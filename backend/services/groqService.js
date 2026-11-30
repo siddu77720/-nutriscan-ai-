@@ -1,16 +1,23 @@
-// backend/services/groqService.js - FIXED WITH CORRECT GROQ MODELS
+// backend/services/groqService.js - UPDATED WITH ACTIVE GROQ MODELS
 
+const path = require('path');
 const Groq = require('groq-sdk');
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '../.env') });
 
 let groq = null;
 
-// ✅ CORRECT: These are the actual models available on Groq as of 2026
-const WORKING_MODELS = [
-  'llama-3.3-70b-versatile',    // Best quality, slower
-  'llama-3.1-8b-instant',        // Fast, good quality
-  'mixtral-8x7b-32768',          // Fallback
-];
+const DEFAULT_PRIMARY_MODEL = 'openai/gpt-oss-120b';
+const DEFAULT_FALLBACK_MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+
+const getConfiguredModels = () => {
+  const primary = (process.env.GROQ_PRIMARY_MODEL || DEFAULT_PRIMARY_MODEL).trim();
+  const fallbacksRaw = process.env.GROQ_FALLBACK_MODELS;
+  const fallbacks = fallbacksRaw
+    ? fallbacksRaw.split(',').map(m => m.trim()).filter(Boolean)
+    : DEFAULT_FALLBACK_MODELS;
+
+  return [...new Set([primary, ...fallbacks].filter(Boolean))];
+};
 
 const initGroq = () => {
   if (!groq && process.env.GROQ_API_KEY && process.env.GROQ_API_KEY !== 'your_groq_api_key_here') {
@@ -18,8 +25,10 @@ const initGroq = () => {
       groq = new Groq({
         apiKey: process.env.GROQ_API_KEY
       });
+      const models = getConfiguredModels();
       console.log('✅ Groq API initialized successfully');
-      console.log('📡 Available models:', WORKING_MODELS.join(', '));
+      console.log('📡 Primary model:', models[0]);
+      console.log('📡 Fallback models:', models.slice(1).join(', ') || 'None');
     } catch (error) {
       console.error('❌ Groq init failed:', error.message);
     }
@@ -73,9 +82,11 @@ const getGroqExplanation = async (ingredientsText, analysisResult) => {
     const goodIngredients = analysisResult.goodIngredients || [];
     const isUnhealthy = score < 4;
     
-    // Try each model in order
-    for (let i = 0; i < WORKING_MODELS.length; i++) {
-      const model = WORKING_MODELS[i];
+    const activeModels = getConfiguredModels();
+
+    // Try each model in order (primary first, then fallbacks)
+    for (let i = 0; i < activeModels.length; i++) {
+      const model = activeModels[i];
       console.log(`📡 Trying model: ${model}...`);
       
       try {
@@ -86,7 +97,7 @@ Health score: ${score}/10
 Harmful ingredients: ${harmfulIngredients.join(', ') || 'None'}
 Good ingredients: ${goodIngredients.join(', ') || 'None'}
 
-Give advice in this EXACT format:
+Give advice in this EXACT format (plain text, no markdown bold):
 
 SUMMARY: (2-3 sentences telling if this product is good or bad for health. Start with "Good news!" if healthy, "Let me be honest..." if not healthy)
 
@@ -114,7 +125,7 @@ IMPORTANT: The alternatives MUST be the SAME TYPE of product, just healthier. Ne
             ],
             model: model,
             temperature: 0.7,
-            max_tokens: 600,
+            max_tokens: 1500,
           });
         }, 2, 1000);
         
@@ -123,15 +134,19 @@ IMPORTANT: The alternatives MUST be the SAME TYPE of product, just healthier. Ne
         if (response && response.trim().length > 100) {
           console.log(`✅ Success with model: ${model}`);
           
-          // Parse response
-          const summaryMatch = response.match(/SUMMARY:\s*([\s\S]*?)(?=HEALTH_DETAILS:|ALTERNATIVES:|$)/i);
-          const healthMatch = response.match(/HEALTH_DETAILS:\s*([\s\S]*?)(?=ALTERNATIVES:|$)/i);
-          const alternativesMatch = response.match(/ALTERNATIVES:\s*([\s\S]*?)$/i);
+          const cleanSection = (text) => text.replace(/^\*+\s*|\s*\*+$/g, '').replace(/\*\*/g, '').trim();
+
+          // Parse response (handles optional markdown ** wrappers around labels)
+          const summaryMatch = response.match(/\*{0,2}SUMMARY:\*{0,2}\s*([\s\S]*?)(?=\*{0,2}HEALTH_DETAILS:|\*{0,2}ALTERNATIVES:|$)/i);
+          const healthMatch = response.match(/\*{0,2}HEALTH_DETAILS:\*{0,2}\s*([\s\S]*?)(?=\*{0,2}ALTERNATIVES:|$)/i);
+          const alternativesMatch = response.match(/\*{0,2}ALTERNATIVES:\*{0,2}\s*([\s\S]*?)$/i);
           
-          summary = summaryMatch ? summaryMatch[1].trim() : getFallbackSummary(analysisResult);
+          summary = summaryMatch && cleanSection(summaryMatch[1])
+            ? cleanSection(summaryMatch[1])
+            : getFallbackSummary(analysisResult);
           
-          if (healthMatch && healthMatch[1].trim()) {
-            const healthText = healthMatch[1].trim();
+          if (healthMatch && cleanSection(healthMatch[1])) {
+            const healthText = cleanSection(healthMatch[1]);
             if (isUnhealthy) {
               harmfulDetails = [healthText];
             } else {
@@ -145,16 +160,27 @@ IMPORTANT: The alternatives MUST be the SAME TYPE of product, just healthier. Ne
           // Parse alternatives from Groq response
           if (alternativesMatch) {
             const altText = alternativesMatch[1].trim();
-            const altLines = altText.split(/[•\-\n]/).filter(line => line.trim().length > 5);
+            const altLines = altText.split(/\n/).map(l => l.replace(/^[\s•\-*]+/, '').trim()).filter(line => line.length > 5);
             for (let line of altLines) {
-              const productMatch = line.match(/^[\s]*(.*?)(?:\s*\(|$)/);
-              if (productMatch) {
-                let productName = productMatch[1].trim();
-                let description = line.replace(productName, '').replace(/[\(\)]/g, '').trim();
-                if (!description) description = 'Healthier alternative';
+              const cleanedLine = line.replace(/\*\*/g, '').trim();
+              let productName = '';
+              let description = '';
+              const parenMatch = cleanedLine.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+              const dashMatch = cleanedLine.match(/^(.*?)\s+[–—-]\s+(.+)$/);
+              if (parenMatch) {
+                productName = parenMatch[1].trim();
+                description = parenMatch[2].trim();
+              } else if (dashMatch) {
+                productName = dashMatch[1].trim();
+                description = dashMatch[2].trim();
+              } else {
+                productName = cleanedLine;
+                description = 'Healthier alternative';
+              }
+              if (productName) {
                 alternatives.push({
                   name: productName,
-                  description: description,
+                  description: description || 'Healthier alternative',
                   link: `https://www.amazon.in/s?k=${encodeURIComponent(productName)}`
                 });
               }
