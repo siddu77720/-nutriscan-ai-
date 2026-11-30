@@ -249,15 +249,71 @@ function logout() {
     showToast('Logged out successfully', 'info');
 }
 
+function handleExpiredSession(message = 'Session expired. Please login again.') {
+    localStorage.removeItem('nutriscan_token');
+    localStorage.removeItem('nutriscan_user');
+    try { sessionStorage.removeItem('nutriscan_last_page'); } catch (e) {}
+    currentUser = null;
+    authToken = null;
+    const authContainer = document.getElementById('authContainer');
+    const mainContainer = document.getElementById('mainContainer');
+    const splash = document.getElementById('splashScreen');
+    if (authContainer) {
+        authContainer.classList.add('active');
+        authContainer.classList.remove('hidden');
+    }
+    if (mainContainer) {
+        mainContainer.classList.remove('active');
+    }
+    if (splash) {
+        splash.classList.remove('active', 'loading-mode');
+    }
+    showToast(message, 'error');
+}
+
+async function validateSession() {
+    const token = localStorage.getItem('nutriscan_token');
+    if (!token || token === 'null' || token === 'undefined') {
+        handleExpiredSession();
+        return;
+    }
+
+    try {
+        const response = await fetch(`${API_URL}/auth/me`, {
+            headers: {
+                'Authorization': `Bearer ${token}`
+            }
+        });
+
+        if (response.status === 401) {
+            const data = await response.json().catch(() => ({}));
+            handleExpiredSession(data.error || 'Session expired. Please login again.');
+            return;
+        }
+
+        if (response.ok) {
+            const data = await response.json();
+            if (data.success && data.user) {
+                currentUser = data.user;
+                localStorage.setItem('nutriscan_user', JSON.stringify(currentUser));
+                loadUserProfile();
+            }
+        }
+    } catch (error) {
+        // Keep cached session if offline or temporary network error
+    }
+}
+
 function checkAuth() {
     const token = localStorage.getItem('nutriscan_token');
     const user = localStorage.getItem('nutriscan_user');
     
-    if (token && user) {
+    if (token && token !== 'null' && token !== 'undefined' && user) {
         authToken = token;
         currentUser = JSON.parse(user);
         showMainApp();
         loadUserProfile();
+        validateSession();
     } else {
         document.getElementById('authContainer').classList.add('active');
         document.getElementById('mainContainer').classList.remove('active');
@@ -411,6 +467,10 @@ async function saveUserProfile() {
     
     try {
         const token = localStorage.getItem('nutriscan_token');
+        if (!token || token === 'null' || token === 'undefined') {
+            handleExpiredSession();
+            return;
+        }
         const response = await fetch(`${API_URL}/auth/profile`, {
             method: 'PUT',
             headers: {
@@ -424,6 +484,11 @@ async function saveUserProfile() {
         });
 
         const data = await response.json();
+
+        if (response.status === 401) {
+            handleExpiredSession(data.error || 'Session expired. Please login again.');
+            return;
+        }
 
         if (data.success) {
             currentUser = data.user;

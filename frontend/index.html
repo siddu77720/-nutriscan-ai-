@@ -1029,6 +1029,12 @@
                             body: JSON.stringify({ currentPassword, newPassword })
                         });
                         const data = await response.json();
+                        if (response.status === 401 && data.error !== 'Current password is incorrect') {
+                            if (typeof handleExpiredSession === 'function') {
+                                handleExpiredSession(data.error || 'Session expired. Please login again.');
+                            }
+                            return;
+                        }
                         if (data.success) {
                             if (typeof showToast === 'function') showToast('✅ Password updated successfully!', 'success');
                             changePasswordForm.reset();

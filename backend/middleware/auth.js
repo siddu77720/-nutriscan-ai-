@@ -8,6 +8,19 @@ const protect = async (req, res, next) => {
   if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
     try {
       token = req.headers.authorization.split(' ')[1];
+      if (!token || token === 'null' || token === 'undefined') {
+        return res.status(401).json({
+          success: false,
+          error: 'Not authorized, no token'
+        });
+      }
+      if (!process.env.JWT_SECRET) {
+        console.error('❌ JWT_SECRET environment variable is not set');
+        return res.status(500).json({
+          success: false,
+          error: 'Server configuration error: JWT_SECRET missing'
+        });
+      }
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       req.user = await User.findById(decoded.id).select('-password');
       
@@ -20,9 +33,12 @@ const protect = async (req, res, next) => {
       
       next();
     } catch (error) {
+      const errorMessage = error.name === 'TokenExpiredError'
+        ? 'Session expired. Please login again.'
+        : 'Not authorized, token failed';
       return res.status(401).json({
         success: false,
-        error: 'Not authorized, token failed'
+        error: errorMessage
       });
     }
   }
