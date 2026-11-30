@@ -80,6 +80,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult) => {
     const score = analysisResult.score;
     const harmfulIngredients = analysisResult.harmfulIngredients || [];
     const goodIngredients = analysisResult.goodIngredients || [];
+    const warnings = (analysisResult.warnings || []).map(w => typeof w === 'string' ? w : w.message).filter(Boolean);
     const isUnhealthy = score < 4;
     
     const activeModels = getConfiguredModels();
@@ -90,33 +91,38 @@ const getGroqExplanation = async (ingredientsText, analysisResult) => {
       console.log(`📡 Trying model: ${model}...`);
       
       try {
-        let prompt = `You are a friendly health advisor. Use very simple English.
+        let prompt = `Analyze the following food product and write a clear, natural, human-sounding nutrition insight.
 
 Product ingredients: ${ingredientsText.substring(0, 800)}
-Health score: ${score}/10
-Harmful ingredients: ${harmfulIngredients.join(', ') || 'None'}
-Good ingredients: ${goodIngredients.join(', ') || 'None'}
+Overall score: ${score}/10
+Ingredients to watch: ${harmfulIngredients.join(', ') || 'None'}
+Beneficial ingredients: ${goodIngredients.join(', ') || 'None'}${warnings.length ? `\nPersonal health notes: ${warnings.join('; ')}` : ''}
 
-Give advice in this EXACT format (plain text, no markdown bold):
+Follow these writing rules strictly:
+- Sound like an experienced, approachable nutritionist speaking in natural, everyday professional English.
+- Never use robotic or cliché openers like "Let me be honest", "Here is the truth", "Good news!", or "As an AI".
+- Keep it concise, grounded, and practical—no exaggeration or lecturing.
 
-SUMMARY: (2-3 sentences telling if this product is good or bad for health. Start with "Good news!" if healthy, "Let me be honest..." if not healthy)
+Use this EXACT format (plain text, no markdown bold):
 
-HEALTH_DETAILS: (2-3 sentences explaining the main health concerns or benefits)
+SUMMARY: (2-3 natural sentences giving a practical verdict on this product—what stands out nutritionally and whether it fits best as an everyday choice or an occasional treat)
 
-ALTERNATIVES: (Suggest 2 specific product names that are THE SAME TYPE but HEALTHIER. If this is a biscuit, suggest healthier biscuits. If chips, suggest healthier chips. If chocolate, suggest healthier chocolate. If bread, suggest healthier bread. Give real product names that exist in Indian market.)
+HEALTH_DETAILS: (2-3 clear sentences explaining how the key ingredients affect the body—such as blood sugar, sodium/blood pressure, fat quality, or fiber/protein—tailored to any personal health notes above if provided)
+
+ALTERNATIVES: (Suggest 2 specific real product names from the SAME food category available in the Indian market that are genuinely healthier—e.g. if this is instant noodles, suggest healthier noodles; if biscuits, healthier biscuits; if chips, healthier chips.)
 
 Format alternatives exactly like this on new lines:
-- Product Name 1 (explain why it's better in short)
-- Product Name 2 (explain why it's better in short)
+- Product Name 1 (short, practical reason why it is a better choice)
+- Product Name 2 (short, practical reason why it is a better choice)
 
-IMPORTANT: The alternatives MUST be the SAME TYPE of product, just healthier. Never suggest a completely different product category.`;
+IMPORTANT: Both alternatives MUST belong to the exact same food category as the scanned item.`;
 
         const completion = await callWithRetry(async () => {
           return await groqClient.chat.completions.create({
             messages: [
               {
                 role: "system",
-                content: "You are a friendly health advisor. Never say 'doctor'. Use very simple English. Be honest, caring, and helpful like a good friend. Always suggest healthier alternatives from the SAME food category."
+                content: "You are a knowledgeable, approachable registered nutritionist. Write in natural, fluent, professional everyday English—warm and direct, never robotic, formulaic, or preachy. Avoid cliché phrases like 'Let me be honest', 'Here is the truth', or 'Good news!'. Never mention 'doctor'. Always recommend healthier alternatives within the exact same food category."
               },
               {
                 role: "user",
@@ -124,7 +130,7 @@ IMPORTANT: The alternatives MUST be the SAME TYPE of product, just healthier. Ne
               }
             ],
             model: model,
-            temperature: 0.7,
+            temperature: 0.65,
             max_tokens: 1500,
           });
         }, 2, 1000);
@@ -355,20 +361,20 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
 function getHarmfulDetails(harmfulIngredients) {
   const details = [];
   if (harmfulIngredients && harmfulIngredients.includes('high sugar')) {
-    details.push('High sugar can spike your blood sugar levels. Too much sugar also adds empty calories that can cause weight gain over time.');
+    details.push('Added sugars digest quickly, which can trigger sharp blood sugar spikes followed by energy dips and extra empty calories.');
   }
   if (harmfulIngredients && harmfulIngredients.includes('high sodium')) {
-    details.push('High sodium is not good for your blood pressure. It can make your heart work harder than it needs to.');
+    details.push('Elevated sodium levels can promote water retention and put extra strain on blood pressure over time.');
   }
   if (harmfulIngredients && harmfulIngredients.includes('palm oil')) {
-    details.push('Palm oil contains saturated fats which can increase your bad cholesterol levels. This is not good for your heart health.');
+    details.push('Palm oil is relatively high in saturated fat, which can raise LDL (bad) cholesterol if consumed frequently.');
   }
   if (harmfulIngredients && harmfulIngredients.includes('artificial colors')) {
-    details.push('Artificial colors have no nutritional value. They are added only to make food look more appealing.');
+    details.push('Synthetic food dyes add visual appeal without offering any nutritional benefit.');
   }
   if (details.length === 0 && harmfulIngredients && harmfulIngredients.length > 0) {
     let ingredientList = harmfulIngredients.join(', ');
-    details.push(ingredientList + ' - These ingredients are not good for your health. Try to limit foods containing them.');
+    details.push(`Contains ${ingredientList}, which are best kept to moderate portions in an everyday diet.`);
   }
   return details;
 }
@@ -376,20 +382,20 @@ function getHarmfulDetails(harmfulIngredients) {
 function getGoodDetails(goodIngredients) {
   const details = [];
   if (goodIngredients && goodIngredients.includes('fiber')) {
-    details.push('Fiber is great for your digestion. It helps you feel full longer and supports heart health.');
+    details.push('Dietary fiber supports healthy digestion, keeps you fuller for longer, and helps steady blood sugar.');
   }
   if (goodIngredients && goodIngredients.includes('protein')) {
-    details.push('Protein is essential for building and repairing muscles. It also helps you feel satisfied after eating.');
+    details.push('Protein helps preserve muscle tissue and increases satiety between meals.');
   }
   if (goodIngredients && goodIngredients.includes('whole grains')) {
-    details.push('Whole grains provide sustained energy throughout the day. They are good for your heart and digestion.');
+    details.push('Whole grains provide slower-releasing energy along with natural micronutrients and fiber.');
   }
   if (goodIngredients && goodIngredients.includes('natural ingredients')) {
-    details.push('Natural ingredients mean fewer artificial additives. This is generally better for your overall health.');
+    details.push('Minimal artificial additives make this a cleaner, less heavily processed choice.');
   }
   if (details.length === 0 && goodIngredients && goodIngredients.length > 0) {
     let ingredientList = goodIngredients.join(', ');
-    details.push(ingredientList + ' - These ingredients are beneficial for your health.');
+    details.push(`Includes ${ingredientList}, which contribute meaningful nutritional value.`);
   }
   return details;
 }
@@ -399,23 +405,17 @@ function getFallbackSummary(analysisResult) {
   const harmful = analysisResult.harmfulIngredients || [];
   
   if (score >= 7) {
-    return 'Good news! This product is actually good for your health. It scores ' + score + ' out of 10. The ingredients are mostly natural and beneficial. You can feel good about including this in your diet.';
+    return `This product earns a solid ${score}/10 thanks to a balanced, largely wholesome ingredient list. It fits comfortably into a regular, health-conscious diet.`;
   } else if (score >= 4) {
-    let harmfulText = '';
-    if (harmful.length > 0) {
-      harmfulText = ' The main concern is ' + harmful.join(', ') + '.';
-    } else {
-      harmfulText = ' It does not have much nutrition.';
-    }
-    return 'Let me be honest - this product is okay but not great. It scores ' + score + ' out of 10.' + harmfulText + ' My advice is to have this only once in a while.';
+    const concern = harmful.length > 0
+      ? `mainly due to ${harmful.join(', ')}`
+      : 'with limited overall nutritional density';
+    return `This item lands in the middle at ${score}/10, ${concern}. It works fine as an occasional choice, especially when paired with whole foods.`;
   } else {
-    let harmfulText = '';
-    if (harmful.length > 0) {
-      harmfulText = ' The main problem is ' + harmful.join(', ') + '.';
-    } else {
-      harmfulText = ' The ingredients are not healthy.';
-    }
-    return 'Here is the truth - this product is not good for your health. It only scores ' + score + ' out of 10.' + harmfulText + ' I would recommend limiting this product.';
+    const concern = harmful.length > 0
+      ? `driven primarily by ${harmful.join(', ')}`
+      : 'due to heavily processed ingredients';
+    return `Scoring ${score}/10, this product is best enjoyed only occasionally, ${concern}. Choosing a less processed option will offer better everyday nutrition.`;
   }
 }
 
