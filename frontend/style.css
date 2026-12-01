@@ -321,6 +321,42 @@ input:focus-visible {
     box-shadow: var(--shadow-focus);
     outline: none;
 }
+.input-group.has-password-toggle input {
+    padding-right: 46px;
+}
+.input-group.has-password-toggle input::-ms-reveal {
+    display: none;
+}
+.input-group .toggle-password-btn {
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 34px;
+    height: 34px;
+    border: none;
+    background: transparent;
+    color: var(--gray);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    z-index: 3;
+    padding: 0;
+    transition: var(--transition);
+}
+.input-group .toggle-password-btn:hover {
+    color: var(--primary-green);
+    background: rgba(22, 163, 74, 0.08);
+}
+.input-group .toggle-password-btn i {
+    position: static;
+    left: auto;
+    font-size: 15px;
+    color: inherit;
+    pointer-events: none;
+}
 
 .auth-btn {
     height: 52px;

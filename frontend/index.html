@@ -89,9 +89,12 @@
                         <i class="fas fa-envelope"></i>
                         <input type="email" id="loginEmail" placeholder="Email address" required>
                     </div>
-                    <div class="input-group">
+                    <div class="input-group has-password-toggle">
                         <i class="fas fa-lock"></i>
                         <input type="password" id="loginPassword" placeholder="Password" required>
+                        <button type="button" class="toggle-password-btn" data-target="loginPassword" aria-label="Show password" aria-pressed="false">
+                            <i class="fas fa-eye"></i>
+                        </button>
                     </div>
                     <!-- FORGOT PASSWORD LINK ADDED -->
                     <div style="text-align: right; margin-top: -12px; margin-bottom: 16px;">
@@ -110,13 +113,19 @@
                         <i class="fas fa-envelope"></i>
                         <input type="email" id="signupEmail" placeholder="Email address" required>
                     </div>
-                    <div class="input-group">
+                    <div class="input-group has-password-toggle">
                         <i class="fas fa-lock"></i>
                         <input type="password" id="signupPassword" placeholder="Password (min 6 characters)" required>
+                        <button type="button" class="toggle-password-btn" data-target="signupPassword" aria-label="Show password" aria-pressed="false">
+                            <i class="fas fa-eye"></i>
+                        </button>
                     </div>
-                    <div class="input-group">
+                    <div class="input-group has-password-toggle">
                         <i class="fas fa-lock"></i>
                         <input type="password" id="signupConfirmPassword" placeholder="Confirm password" required>
+                        <button type="button" class="toggle-password-btn" data-target="signupConfirmPassword" aria-label="Show password" aria-pressed="false">
+                            <i class="fas fa-eye"></i>
+                        </button>
                     </div>
                     <button type="submit" class="auth-btn">Create Account</button>
                 </form>
@@ -484,17 +493,26 @@
                         <div class="settings-card">
                             <h3><i class="fas fa-lock"></i> Change Password</h3>
                             <form id="changePasswordForm">
-                                <div class="input-group">
+                                <div class="input-group has-password-toggle">
                                     <i class="fas fa-lock"></i>
                                     <input type="password" id="currentPasswordInput" placeholder="Current password" required>
+                                    <button type="button" class="toggle-password-btn" data-target="currentPasswordInput" aria-label="Show password" aria-pressed="false">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
                                 </div>
-                                <div class="input-group">
+                                <div class="input-group has-password-toggle">
                                     <i class="fas fa-key"></i>
                                     <input type="password" id="newPasswordInput" placeholder="New password (min 6 characters)" required>
+                                    <button type="button" class="toggle-password-btn" data-target="newPasswordInput" aria-label="Show password" aria-pressed="false">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
                                 </div>
-                                <div class="input-group">
+                                <div class="input-group has-password-toggle">
                                     <i class="fas fa-key"></i>
                                     <input type="password" id="confirmNewPasswordInput" placeholder="Confirm new password" required>
+                                    <button type="button" class="toggle-password-btn" data-target="confirmNewPasswordInput" aria-label="Show password" aria-pressed="false">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
                                 </div>
                                 <button type="submit" class="auth-btn" id="changePasswordBtn">Update Password</button>
                             </form>
