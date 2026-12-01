@@ -174,14 +174,21 @@ const validateNumericClaims = (text, nutrition) => {
     return null;
   };
 
-  // Calories (kcal)
-  const calErr = checkMatches(
-    /(\d+(?:\.\d+)?)\s*kcal\b/gi,
+  // Calories (kcal / calories / cal — excluding kJ and daily-limit reference phrases)
+  const calErrA = checkMatches(
+    /(\d+(?:\.\d+)?)\s*(?:kcal|calories?|cals?)\b/gi,
     nutrition?.calories,
     'calories',
     (v) => Math.max(2, v * 0.05)
   );
-  if (calErr) return calErr;
+  if (calErrA) return calErrA;
+  const calErrB = checkMatches(
+    /\b(?:calories?|energy)\s*(?:is|are|of|at|:|=|~|approx\.?|about)?\s*(\d+(?:\.\d+)?)(?!\s*k?j\b)\b/gi,
+    nutrition?.calories,
+    'calories',
+    (v) => Math.max(2, v * 0.05)
+  );
+  if (calErrB) return calErrB;
 
   // Reference-basis mismatch check: never let AI describe per_serving as per 100g/ml or per_100ml as per 100g/serving
   const hasNutrition = nutrition && typeof nutrition === 'object';
@@ -206,42 +213,42 @@ const validateNumericClaims = (text, nutrition) => {
     }
   }
 
-  // Sugar (g)
+  // Sugar (g / grams)
   const sugarErrA = checkMatches(
-    /(?:sugars?|added\s+sugars?)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    /(?:total\s+|added\s+)?sugars?\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
     nutrition?.sugar,
     'sugar',
     () => 0.5
   );
   if (sugarErrA) return sugarErrA;
   const sugarErrB = checkMatches(
-    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?(?:total\s+|added\s+)?sugars?\b/gi,
+    /(\d+(?:\.\d+)?)\s*(?:g|grams?)\s*(?:of\s+)?(?:total\s+|added\s+)?sugars?\b/gi,
     nutrition?.sugar,
     'sugar',
     () => 0.5
   );
   if (sugarErrB) return sugarErrB;
 
-  // Protein (g)
+  // Protein (g / grams)
   const protErrA = checkMatches(
-    /(?:proteins?)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    /(?:proteins?)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
     nutrition?.protein,
     'protein',
     () => 0.5
   );
   if (protErrA) return protErrA;
   const protErrB = checkMatches(
-    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?proteins?\b/gi,
+    /(\d+(?:\.\d+)?)\s*(?:g|grams?)\s*(?:of\s+)?proteins?\b/gi,
     nutrition?.protein,
     'protein',
     () => 0.5
   );
   if (protErrB) return protErrB;
 
-  // Sodium (mg or g)
-  const sodiumTransform = (v, unit) => (unit === 'g' ? v * 1000 : v);
+  // Sodium (mg / g / milligrams / grams)
+  const sodiumTransform = (v, unit) => (unit === 'g' || unit === 'gram' || unit === 'grams' ? v * 1000 : v);
   const sodErrA = checkMatches(
-    /(?:sodium)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*(mg|g)\b/gi,
+    /(?:sodium)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(mg|g|milligrams?|grams?)\b/gi,
     nutrition?.sodium,
     'sodium',
     (v) => Math.max(5, v * 0.05),
@@ -249,7 +256,7 @@ const validateNumericClaims = (text, nutrition) => {
   );
   if (sodErrA) return sodErrA;
   const sodErrB = checkMatches(
-    /(\d+(?:\.\d+)?)\s*(mg|g)\s*(?:of\s+)?sodium\b/gi,
+    /(\d+(?:\.\d+)?)\s*(mg|g|milligrams?|grams?)\s*(?:of\s+)?sodium\b/gi,
     nutrition?.sodium,
     'sodium',
     (v) => Math.max(5, v * 0.05),
@@ -257,48 +264,48 @@ const validateNumericClaims = (text, nutrition) => {
   );
   if (sodErrB) return sodErrB;
 
-  // Saturated fat (g)
+  // Saturated fat (g / grams)
   const satErrA = checkMatches(
-    /(?:saturated\s+fat(?:ty\s+acids)?|saturates)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    /(?:sat(?:urated)?\s+fat(?:ty\s+acids)?|saturates)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
     nutrition?.saturatedFat,
     'saturated fat',
     () => 0.5
   );
   if (satErrA) return satErrA;
   const satErrB = checkMatches(
-    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?saturated\s+fat(?:ty\s+acids)?\b/gi,
+    /(\d+(?:\.\d+)?)\s*(?:g|grams?)\s*(?:of\s+)?(?:sat(?:urated)?\s+fat(?:ty\s+acids)?|saturates)\b/gi,
     nutrition?.saturatedFat,
     'saturated fat',
     () => 0.5
   );
   if (satErrB) return satErrB;
 
-  // Total fat (g) — ignore saturated/trans fat phrases
+  // Total fat (g / grams) — ignore saturated/trans fat phrases
   const fatErrA = checkMatches(
-    /(?<!saturated\s+)(?<!trans\s+)\b(?:total\s+)?fat\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    /(?<!saturated\s+)(?<!sat\s+)(?<!trans\s+)\b(?:total\s+)?fat\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
     nutrition?.fat,
     'total fat',
     () => 0.5
   );
   if (fatErrA) return fatErrA;
   const fatErrB = checkMatches(
-    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?(?:total\s+)?fat\b(?![^.]*saturated)/gi,
+    /(\d+(?:\.\d+)?)\s*(?:g|grams?)\s*(?:of\s+)?(?:total\s+)?fat\b/gi,
     nutrition?.fat,
     'total fat',
     () => 0.5
   );
   if (fatErrB) return fatErrB;
 
-  // Fiber (g)
+  // Fiber (g / grams)
   const fibErrA = checkMatches(
-    /(?:dietary\s+)?fib(?:er|re)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    /(?:dietary\s+)?fib(?:er|re)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
     nutrition?.fiber,
     'fiber',
     () => 0.5
   );
   if (fibErrA) return fibErrA;
   const fibErrB = checkMatches(
-    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?(?:dietary\s+)?fib(?:er|re)\b/gi,
+    /(\d+(?:\.\d+)?)\s*(?:g|grams?)\s*(?:of\s+)?(?:dietary\s+)?fib(?:er|re)\b/gi,
     nutrition?.fiber,
     'fiber',
     () => 0.5
@@ -309,16 +316,33 @@ const validateNumericClaims = (text, nutrition) => {
 };
 
 const COMPARATIVE_CLAIM_PATTERNS = [
-  { key: 'sugar', regex: /\b(less|lower|reduced)\s+(?:added\s+)?sugars?\b|\bno\s+added\s+sugar\b|\bsugar[- ]?free\b/i, comparator: 'lower' },
-  { key: 'sodium', regex: /\b(less|lower|reduced)\s+(?:sodium|salt)\b|\blow\s+(?:sodium|salt)\b/i, comparator: 'lower' },
-  { key: 'saturatedFat', regex: /\b(less|lower|reduced)\s+saturated\s+fat\b/i, comparator: 'lower' },
-  { key: 'fat', regex: /\b(less|lower|reduced)\s+(?:total\s+)?fat\b/i, comparator: 'lower' },
-  { key: 'calories', regex: /\b(fewer|less|lower|reduced)\s+calories\b/i, comparator: 'lower' },
+  { key: 'sugar', regex: /\b(less|lower|reduced)\s+(?:added\s+)?sugars?\b|\bno\s+(?:added\s+)?sugar\b|\bzero\s+sugar\b|\bsugar[- ]?free\b/i, comparator: 'lower' },
+  { key: 'sodium', regex: /\b(less|lower|reduced)\s+(?:sodium|salt)\b|\blow\s+(?:sodium|salt)\b|\bsalt[- ]?free\b/i, comparator: 'lower' },
+  { key: 'saturatedFat', regex: /\b(less|lower|reduced)\s+sat(?:urated)?\s+fat\b/i, comparator: 'lower' },
+  { key: 'fat', regex: /\b(less|lower|reduced)\s+(?:total\s+)?fat\b|\bfat[- ]?free\b/i, comparator: 'lower' },
+  { key: 'calories', regex: /\b(fewer|less|lower|reduced)\s+calories\b|\bzero\s+calories\b|\bcalorie[- ]?free\b/i, comparator: 'lower' },
   { key: 'protein', regex: /\b(more|higher)\s+protein\b/i, comparator: 'higher' },
   { key: 'fiber', regex: /\b(more|higher)\s+fib(?:er|re)\b/i, comparator: 'higher' }
 ];
 
-const GENERAL_UNVERIFIED_PATTERN = /\b(healthier\s+than|better\s+for\s+you\s+than|much\s+healthier|no\s+palm\s+oil|\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher))\b/i;
+const GENERAL_UNVERIFIED_PATTERN = /\b(healthier(?:\s+(?:than|option|choice|alternative|swap|pick))?|better\s+for\s+you(?:\s+than)?|better\s+choice|much\s+healthier|no\s+palm\s+oil|\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher))\b/i;
+
+const GENERAL_ALT_FALLBACK = 'General suggestion (nutritional comparison not verified); check the package nutrition label before choosing.';
+
+const stripUnsupportedClaimsFromName = (rawName) => {
+  if (!rawName || typeof rawName !== 'string') return '';
+  let cleaned = rawName
+    .replace(/\([^)]*(?:\d+\s*(?:kcal|cals?|calories?|g|grams?|mg|milligrams?|%)|sugar|sodium|salt|fat|protein|fib(?:er|re)|less|lower|fewer|reduced|more|higher|healthier)[^)]*\)/gi, '')
+    .replace(/\b\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher)\s+(?:total\s+|added\s+|sat(?:urated)?\s+)?(?:sugars?|sodium|salt|fat|calories?|protein|fib(?:er|re))?\b/gi, '')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:kcal|cals?|calories?|g|grams?|mg|milligrams?)\s*(?:of\s+)?(?:total\s+|added\s+|sat(?:urated)?\s+)?(?:sugars?|sodium|salt|fat|calories?|protein|fib(?:er|re))?\b/gi, '')
+    .replace(/\b(?:much\s+healthier|healthier(?:\s+(?:option|choice|alternative|swap|pick))?|better\s+for\s+you|better\s+choice|(?:less|lower|reduced)\s+(?:added\s+)?sugars?|(?:no\s+(?:added\s+)?|zero[- ]?)sugar|sugar[- ]?free|(?:less|lower|reduced|low)\s+(?:sodium|salt)|salt[- ]?free|(?:less|lower|reduced)\s+(?:total\s+|sat(?:urated)?\s+)?fat|fat[- ]?free|(?:fewer|less|lower|reduced)\s+calories|(?:zero[- ]?|calorie[- ]?free)|(?:more|higher)\s+(?:protein|fib(?:er|re)))\b/gi, '')
+    .replace(/\b(?:with|only|just|approx\.?|about|under|and|contains|provides)\s*$/i, '')
+    .replace(/^\s*(?:with|and|for)\b\s*/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s\-–,:]+|[\s\-–,:]+$/g, '')
+    .trim();
+  return cleaned;
+};
 
 const detectAlternativeCategory = (text) => {
   const t = (text || '').toLowerCase();
@@ -336,105 +360,131 @@ const detectAlternativeCategory = (text) => {
 const validateAlternativeEntry = (item, scannedNutrition = null, productContextText = '') => {
   if (!item || typeof item !== 'object') return null;
   const cleanText = (s) => (typeof s === 'string' ? s.replace(/\*\*/g, '').trim() : '');
-  const name = cleanText(item.name);
-  if (!name || name.length < 3) return null;
+  const rawName = cleanText(item.name);
+  if (!rawName || rawName.length < 3) return null;
 
   // Reject cross-category recommendations across distinct categories (noodles, biscuits, beverages, snacks, milk, cereal)
   const scannedCategory = detectAlternativeCategory(productContextText);
-  const altCategory = detectAlternativeCategory(name);
+  const altCategory = detectAlternativeCategory(rawName);
   if (scannedCategory && altCategory && scannedCategory !== altCategory) {
     return null;
   }
 
   const rawReason = cleanText(item.reason || item.description);
   const altNutrition = item.verifiedNutrition || null;
-  const sameBasis = Boolean(
-    scannedNutrition &&
+  const hasVerifiedAltNutrition = Boolean(
     altNutrition &&
-    scannedNutrition.basis &&
+    typeof altNutrition === 'object' &&
     altNutrition.basis &&
+    altNutrition.basis !== 'unknown'
+  );
+  const sameBasis = Boolean(
+    hasVerifiedAltNutrition &&
+    scannedNutrition &&
+    scannedNutrition.basis &&
     scannedNutrition.basis !== 'unknown' &&
     scannedNutrition.basis === altNutrition.basis
   );
 
-  // Check explicit percentage reduction / increase claims (e.g., "50% less fat")
-  const pctMatch = rawReason.match(/(\d+(?:\.\d+)?)%\s*(less|lower|fewer|reduced|more|higher)\s+(sugar|sugars|sodium|salt|fat|saturated fat|calories|protein|fiber|fibre)/i);
-  const matchedComparatives = COMPARATIVE_CLAIM_PATTERNS.filter(p => p.regex.test(rawReason));
-  const hasAnyComparative = matchedComparatives.length > 0 || GENERAL_UNVERIFIED_PATTERN.test(rawReason) || Boolean(pctMatch);
+  const combinedText = `${rawName} ${rawReason}`.trim();
+  const standaloneNumErr = validateNumericClaims(combinedText, hasVerifiedAltNutrition ? altNutrition : null);
+  const hasAnyStandaloneNumberClaim = Boolean(validateNumericClaims(combinedText, null));
 
-  if (!hasAnyComparative && rawReason) {
+  const pctRegex = /(\d+(?:\.\d+)?)%\s*(less|lower|fewer|reduced|more|higher)\s+(sugar|sugars|sodium|salt|fat|saturated fat|sat fat|calories|protein|fiber|fibre)/gi;
+  const pctMatches = [];
+  let pm;
+  while ((pm = pctRegex.exec(combinedText)) !== null) {
+    pctMatches.push(pm);
+  }
+
+  const matchedComparatives = COMPARATIVE_CLAIM_PATTERNS.filter(p => p.regex.test(combinedText));
+  const hasHealthClaim = GENERAL_UNVERIFIED_PATTERN.test(combinedText);
+  const hasAnyClaim = hasAnyStandaloneNumberClaim || matchedComparatives.length > 0 || pctMatches.length > 0 || hasHealthClaim;
+
+  if (!hasAnyClaim && rawReason) {
     return {
-      name,
+      name: rawName,
       description: rawReason,
-      link: `https://www.amazon.in/s?k=${encodeURIComponent(name)}`,
+      link: `https://www.amazon.in/s?k=${encodeURIComponent(rawName)}`,
       isGeneralSuggestion: true,
       comparisonVerified: false
     };
   }
 
-  // If comparative claims are made, verify EVERY one against same-basis verified nutrition data
-  if (sameBasis) {
-    let allVerified = true;
+  // Verify standalone numeric claims against verified altNutrition, and comparative/% claims against same-basis scannedNutrition
+  if (hasVerifiedAltNutrition && standaloneNumErr === null) {
+    const needsComparison = matchedComparatives.length > 0 || pctMatches.length > 0;
+    let allVerified = !needsComparison || sameBasis;
 
-    if (pctMatch) {
-      const claimedPct = parseFloat(pctMatch[1]);
-      const dir = pctMatch[2].toLowerCase();
-      const rawNutrient = pctMatch[3].toLowerCase();
+    if (allVerified && needsComparison) {
       const fieldMap = {
         sugar: 'sugar', sugars: 'sugar',
         sodium: 'sodium', salt: 'sodium',
-        fat: 'fat', 'saturated fat': 'saturatedFat',
+        fat: 'fat', 'saturated fat': 'saturatedFat', 'sat fat': 'saturatedFat',
         calories: 'calories', protein: 'protein',
         fiber: 'fiber', fibre: 'fiber'
       };
-      const field = fieldMap[rawNutrient];
-      const baseVal = field ? scannedNutrition[field] : null;
-      const altVal = field ? altNutrition[field] : null;
-      if (typeof baseVal !== 'number' || typeof altVal !== 'number' || baseVal <= 0) {
-        allVerified = false;
-      } else {
+
+      for (const m of pctMatches) {
+        const claimedPct = parseFloat(m[1]);
+        const dir = m[2].toLowerCase();
+        const field = fieldMap[m[3].toLowerCase()];
+        const baseVal = field ? scannedNutrition[field] : null;
+        const altVal = field ? altNutrition[field] : null;
+        if (typeof baseVal !== 'number' || typeof altVal !== 'number' || baseVal <= 0) {
+          allVerified = false;
+          break;
+        }
         const isReduction = ['less', 'lower', 'fewer', 'reduced'].includes(dir);
         const actualPct = isReduction
           ? ((baseVal - altVal) / baseVal) * 100
           : ((altVal - baseVal) / baseVal) * 100;
         if (actualPct <= 0 || Math.abs(actualPct - claimedPct) > 2.5) {
           allVerified = false;
+          break;
+        }
+      }
+
+      if (allVerified) {
+        for (const comp of matchedComparatives) {
+          const baseVal = scannedNutrition[comp.key];
+          const altVal = altNutrition[comp.key];
+          if (typeof baseVal !== 'number' || typeof altVal !== 'number') {
+            allVerified = false;
+            break;
+          }
+          if (comp.comparator === 'lower' && !(altVal < baseVal)) {
+            allVerified = false;
+            break;
+          }
+          if (comp.comparator === 'higher' && !(altVal > baseVal)) {
+            allVerified = false;
+            break;
+          }
         }
       }
     }
 
-    for (const comp of matchedComparatives) {
-      const baseVal = scannedNutrition[comp.key];
-      const altVal = altNutrition[comp.key];
-      if (typeof baseVal !== 'number' || typeof altVal !== 'number') {
-        allVerified = false;
-        break;
-      }
-      if (comp.comparator === 'lower' && !(altVal < baseVal)) {
-        allVerified = false;
-        break;
-      }
-      if (comp.comparator === 'higher' && !(altVal > baseVal)) {
-        allVerified = false;
-        break;
-      }
-    }
-
-    if (allVerified && (matchedComparatives.length > 0 || pctMatch) && !/\b(healthier than|better for you than|no palm oil)\b/i.test(rawReason)) {
+    const unsupportedHealthHype = /\b(healthier(?:\s+(?:than|option|choice|alternative|swap|pick))?|better\s+for\s+you(?:\s+than)?|better\s+choice|much\s+healthier|no\s+palm\s+oil)\b/i.test(combinedText) && !(sameBasis && needsComparison && allVerified);
+    if (allVerified && !unsupportedHealthHype && rawReason) {
       return {
-        name,
+        name: rawName,
         description: rawReason,
-        link: `https://www.amazon.in/s?k=${encodeURIComponent(name)}`,
+        link: `https://www.amazon.in/s?k=${encodeURIComponent(rawName)}`,
         isGeneralSuggestion: false,
-        comparisonVerified: true
+        comparisonVerified: Boolean(sameBasis && needsComparison)
       };
     }
   }
 
+  // Fallback for unverified claims: strip unsupported numeric/comparative statements from both name and description
+  const safeName = stripUnsupportedClaimsFromName(rawName);
+  if (!safeName || safeName.length < 3) return null;
+
   return {
-    name,
-    description: 'General suggestion (nutritional comparison not verified); check the package nutrition label before choosing.',
-    link: `https://www.amazon.in/s?k=${encodeURIComponent(name)}`,
+    name: safeName,
+    description: GENERAL_ALT_FALLBACK,
+    link: `https://www.amazon.in/s?k=${encodeURIComponent(safeName)}`,
     isGeneralSuggestion: true,
     comparisonVerified: false
   };
@@ -446,7 +496,7 @@ const sanitizeAlternativeReason = (reason, scannedNutrition = null, altVerifiedN
     scannedNutrition,
     ''
   );
-  return res ? res.description : 'General suggestion (nutritional comparison not verified); check the package nutrition label before choosing.';
+  return res ? res.description : GENERAL_ALT_FALLBACK;
 };
 
 const parseAndValidateAiResponse = (rawContent, ingredientsText, analysisResult, productInfo = {}) => {

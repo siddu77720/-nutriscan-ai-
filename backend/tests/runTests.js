@@ -894,6 +894,108 @@ async function main() {
     assert.deepStrictEqual(allCrossCatAi.data.alternatives, []);
   });
 
+  await test('Alternative standalone numerical, wording-bypass & fixture validation (all 10 regression cases)', async () => {
+    const oreoFormatted = barcodeService.formatProductData(offFixtures['7622010001858'].found, '7622010001858');
+    const marieFormatted = barcodeService.formatProductData(offFixtures['8901063162532'].found, '8901063162532');
+
+    // Cases 1-7: Standalone fabricated numbers & wording bypasses in reason AND name -> stripped cleanly without fabrication
+    const unverifiedCases = [
+      { label: 'sugar', name: 'Whole-Wheat Biscuits', reason: 'Contains 5 g sugar.' },
+      { label: 'calories', name: 'Baked Crackers', reason: 'Provides 120 calories.' },
+      { label: 'sodium', name: 'Oat Biscuits', reason: 'Contains 250 mg sodium.' },
+      { label: 'protein', name: 'Multigrain Biscuits', reason: 'Contains 3 g protein.' },
+      { label: 'satfat_fiber', name: 'Digestive Biscuits', reason: 'Contains 2 g saturated fat and provides 8 g fibre.' },
+      { label: 'pct_reduction', name: 'Oat Digestive Biscuits', reason: 'Provides 50% less fat than standard packs.' },
+      { label: 'lower_sugar_and_name', name: 'Lower Sugar Oat Cookies (5g sugar, 120 calories)', reason: 'Only 5 grams of added sugar and healthier choice' }
+    ];
+
+    for (const tc of unverifiedCases) {
+      const out = groqService.validateAlternativeEntry(
+        { name: tc.name, reason: tc.reason },
+        oreoFormatted.nutrition,
+        'Oreo biscuit'
+      );
+      assert.ok(out, `Expected sanitized general suggestion for case: ${tc.label}`);
+      assert.strictEqual(out.isGeneralSuggestion, true);
+      assert.strictEqual(out.comparisonVerified, false);
+      assert.ok(!/\d+\s*(?:g|grams?|mg|kcal|calories?|%)/i.test(out.name), `Fabricated number leaked in name for ${tc.label}: ${out.name}`);
+      assert.ok(!/\b(5\s*g|120\s*cal|250\s*mg|3\s*g|2\s*g|8\s*g|50%|lower sugar|healthier)\b/i.test(out.description), `Unverified claim leaked in description for ${tc.label}: ${out.description}`);
+      assert.ok(/general suggestion/i.test(out.description));
+    }
+
+    // Also verify end-to-end through mocked Groq AI JSON response in getGroqExplanation
+    const mockClient = {
+      chat: {
+        completions: {
+          create: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  summary: 'Oreo provides 472 kcal and 35 g sugar per 100 g from sugar and wheat flour.',
+                  harmfulDetails: ['Contains 35 g sugar per 100 g.'],
+                  goodDetails: [],
+                  alternatives: [
+                    { name: 'Whole-Wheat Digestive Biscuits (120 calories)', reason: 'Contains 5 g sugar and 8 g fibre per pack.' },
+                    { name: 'Oats & Multigrain Biscuits', reason: 'General biscuit suggestion; compare the package nutrition label.' }
+                  ]
+                })
+              }
+            }]
+          })
+        }
+      }
+    };
+    const aiOut = await groqService.getGroqExplanation(
+      oreoFormatted.ingredients,
+      { score: 3.1, rating: 'Unhealthy', harmfulIngredients: ['high sugar', 'refined flour'], goodIngredients: [], warnings: [] },
+      { name: oreoFormatted.name, brand: oreoFormatted.brand, nutrition: oreoFormatted.nutrition, categories: oreoFormatted.categories },
+      { groqClient: mockClient, models: ['openai/gpt-oss-120b'] }
+    );
+    assert.strictEqual(aiOut.alternatives.length, 2);
+    assert.strictEqual(aiOut.alternatives[0].name, 'Whole-Wheat Digestive Biscuits');
+    assert.ok(!/5 g sugar|8 g fibre|120 calories/i.test(aiOut.alternatives[0].description));
+    assert.strictEqual(aiOut.alternatives[1].isGeneralSuggestion, true);
+    assert.ok(aiOut.alternatives[1].description.includes('General biscuit suggestion'));
+
+    // Case 8: Different serving-size/basis comparison (per_serving vs per_100g) -> rejected comparative wording
+    const basisMismatch = groqService.validateAlternativeEntry(
+      {
+        name: 'Whole-Wheat Digestive Biscuits',
+        reason: 'Contains 2 g sugar and fewer calories than Oreo',
+        verifiedNutrition: { basis: 'per_serving', sugar: 2, calories: 110, sodium: 90, fat: 3, saturatedFat: 1, protein: 2, fiber: 3 }
+      },
+      oreoFormatted.nutrition,
+      'Oreo biscuit'
+    );
+    assert.strictEqual(basisMismatch.comparisonVerified, false);
+    assert.strictEqual(basisMismatch.isGeneralSuggestion, true);
+    assert.ok(!/2 g sugar|fewer calories/i.test(basisMismatch.description));
+
+    // Case 9: Valid comparison with verified OFF product fixtures (Britannia Marie Gold vs Oreo, both per_100g)
+    const validFixtureComparison = groqService.validateAlternativeEntry(
+      {
+        name: marieFormatted.name,
+        reason: 'Provides 445 kcal, 21.2 g sugar, 7.9 g protein, and lower sugar per 100 g with higher protein.',
+        verifiedNutrition: marieFormatted.nutrition
+      },
+      oreoFormatted.nutrition,
+      'Oreo biscuit'
+    );
+    assert.strictEqual(validFixtureComparison.comparisonVerified, true);
+    assert.strictEqual(validFixtureComparison.isGeneralSuggestion, false);
+    assert.ok(validFixtureComparison.description.includes('21.2 g sugar'));
+
+    // Case 10: General suggestion without unsupported numerical claims -> preserved as general suggestion
+    const cleanGeneral = groqService.validateAlternativeEntry(
+      { name: 'Rolled Oats Biscuits', reason: 'General biscuit-category suggestion; check ingredients and sugar per 100 g on the label.' },
+      oreoFormatted.nutrition,
+      'Oreo biscuit'
+    );
+    assert.strictEqual(cleanGeneral.isGeneralSuggestion, true);
+    assert.strictEqual(cleanGeneral.comparisonVerified, false);
+    assert.ok(cleanGeneral.description.includes('General biscuit-category suggestion'));
+  });
+
   // =========================================================================
   // F. SECURITY, VALIDATION & RATE-LIMITING TESTS
   // =========================================================================
