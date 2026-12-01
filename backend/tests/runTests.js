@@ -898,28 +898,34 @@ async function main() {
     const oreoFormatted = barcodeService.formatProductData(offFixtures['7622010001858'].found, '7622010001858');
     const marieFormatted = barcodeService.formatProductData(offFixtures['8901063162532'].found, '8901063162532');
 
-    // Cases 1-7: Standalone fabricated numbers & wording bypasses in reason AND name -> stripped cleanly without fabrication
+    // Cases 1-9: Standalone fabricated numbers, wording bypasses, and unsupported comparative/health claims -> stripped cleanly
     const unverifiedCases = [
       { label: 'sugar', name: 'Whole-Wheat Biscuits', reason: 'Contains 5 g sugar.' },
+      { label: 'sugar_wording', name: 'Oat Biscuits', reason: 'Sugar: only 5 g per pack.' },
       { label: 'calories', name: 'Baked Crackers', reason: 'Provides 120 calories.' },
+      { label: 'calories_hyphen', name: '120-calorie Oat Biscuits', reason: 'A 120-calorie biscuit option.' },
       { label: 'sodium', name: 'Oat Biscuits', reason: 'Contains 250 mg sodium.' },
       { label: 'protein', name: 'Multigrain Biscuits', reason: 'Contains 3 g protein.' },
-      { label: 'satfat_fiber', name: 'Digestive Biscuits', reason: 'Contains 2 g saturated fat and provides 8 g fibre.' },
+      { label: 'protein_parens', name: 'Multigrain Biscuits', reason: 'High protein (3 g) option.' },
+      { label: 'satfat', name: 'Digestive Biscuits', reason: 'Contains 2 g saturated fat.' },
+      { label: 'fiber', name: 'Bran Biscuits', reason: 'Provides 8 g fiber.' },
       { label: 'pct_reduction', name: 'Oat Digestive Biscuits', reason: 'Provides 50% less fat than standard packs.' },
-      { label: 'lower_sugar_and_name', name: 'Lower Sugar Oat Cookies (5g sugar, 120 calories)', reason: 'Only 5 grams of added sugar and healthier choice' }
+      { label: 'lower_sugar_and_name', name: 'Lower Sugar Oat Cookies (5g sugar, 120 calories)', reason: 'Only 5 grams of added sugar' },
+      { label: 'healthier_than', name: 'Ragi Biscuits', reason: 'This product is healthier than Oreo for daily snacking.' },
+      { label: 'alt_summary_field', name: 'Whole-Wheat Crackers', reason: 'General cracker suggestion.', nutritionSummary: 'Contains 4 g sugar and 150 mg sodium.' }
     ];
 
     for (const tc of unverifiedCases) {
       const out = groqService.validateAlternativeEntry(
-        { name: tc.name, reason: tc.reason },
+        { name: tc.name, reason: tc.reason, nutritionSummary: tc.nutritionSummary },
         oreoFormatted.nutrition,
         'Oreo biscuit'
       );
       assert.ok(out, `Expected sanitized general suggestion for case: ${tc.label}`);
       assert.strictEqual(out.isGeneralSuggestion, true);
       assert.strictEqual(out.comparisonVerified, false);
-      assert.ok(!/\d+\s*(?:g|grams?|mg|kcal|calories?|%)/i.test(out.name), `Fabricated number leaked in name for ${tc.label}: ${out.name}`);
-      assert.ok(!/\b(5\s*g|120\s*cal|250\s*mg|3\s*g|2\s*g|8\s*g|50%|lower sugar|healthier)\b/i.test(out.description), `Unverified claim leaked in description for ${tc.label}: ${out.description}`);
+      assert.ok(!/\d+\s*[-]?\s*(?:g|grams?|mg|kcal|calories?|calorie|%)/i.test(out.name), `Fabricated number leaked in name for ${tc.label}: ${out.name}`);
+      assert.ok(!/\b(5\s*g|4\s*g|120[\s-]*cal|250\s*mg|150\s*mg|3\s*g|2\s*g|8\s*g|50%|lower sugar|healthier)\b/i.test(out.description), `Unverified claim leaked in description for ${tc.label}: ${out.description}`);
       assert.ok(/general suggestion/i.test(out.description));
     }
 

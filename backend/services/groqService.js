@@ -175,15 +175,16 @@ const validateNumericClaims = (text, nutrition) => {
   };
 
   // Calories (kcal / calories / cal — excluding kJ and daily-limit reference phrases)
+  const sep = '(?:[:=\\-–—~(]|\\s+(?:is|are|of|at|approx\\.?|about|around|only|just|under|less\\s+than|over|up\\s+to)){0,3}\\s*';
   const calErrA = checkMatches(
-    /(\d+(?:\.\d+)?)\s*(?:kcal|calories?|cals?)\b/gi,
+    /(\d+(?:\.\d+)?)\s*[-]?\s*(?:kcal|calories?|cals?)\b/gi,
     nutrition?.calories,
     'calories',
     (v) => Math.max(2, v * 0.05)
   );
   if (calErrA) return calErrA;
   const calErrB = checkMatches(
-    /\b(?:calories?|energy)\s*(?:is|are|of|at|:|=|~|approx\.?|about)?\s*(\d+(?:\.\d+)?)(?!\s*k?j\b)\b/gi,
+    new RegExp(`\\b(?:calories?|energy)\\s*${sep}(\\d+(?:\\.\\d+)?)(?!\\s*k?j\\b)\\b`, 'gi'),
     nutrition?.calories,
     'calories',
     (v) => Math.max(2, v * 0.05)
@@ -215,7 +216,7 @@ const validateNumericClaims = (text, nutrition) => {
 
   // Sugar (g / grams)
   const sugarErrA = checkMatches(
-    /(?:total\s+|added\s+)?sugars?\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
+    new RegExp(`(?:total\\s+|added\\s+)?sugars?\\s*${sep}(\\d+(?:\\.\\d+)?)\\s*(?:g|grams?)\\b`, 'gi'),
     nutrition?.sugar,
     'sugar',
     () => 0.5
@@ -231,7 +232,7 @@ const validateNumericClaims = (text, nutrition) => {
 
   // Protein (g / grams)
   const protErrA = checkMatches(
-    /(?:proteins?)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
+    new RegExp(`(?:proteins?)\\s*${sep}(\\d+(?:\\.\\d+)?)\\s*(?:g|grams?)\\b`, 'gi'),
     nutrition?.protein,
     'protein',
     () => 0.5
@@ -248,7 +249,7 @@ const validateNumericClaims = (text, nutrition) => {
   // Sodium (mg / g / milligrams / grams)
   const sodiumTransform = (v, unit) => (unit === 'g' || unit === 'gram' || unit === 'grams' ? v * 1000 : v);
   const sodErrA = checkMatches(
-    /(?:sodium)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(mg|g|milligrams?|grams?)\b/gi,
+    new RegExp(`(?:sodium)\\s*${sep}(\\d+(?:\\.\\d+)?)\\s*(mg|g|milligrams?|grams?)\\b`, 'gi'),
     nutrition?.sodium,
     'sodium',
     (v) => Math.max(5, v * 0.05),
@@ -266,7 +267,7 @@ const validateNumericClaims = (text, nutrition) => {
 
   // Saturated fat (g / grams)
   const satErrA = checkMatches(
-    /(?:sat(?:urated)?\s+fat(?:ty\s+acids)?|saturates)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
+    new RegExp(`(?:sat(?:urated)?\\s+fat(?:ty\\s+acids)?|saturates)\\s*${sep}(\\d+(?:\\.\\d+)?)\\s*(?:g|grams?)\\b`, 'gi'),
     nutrition?.saturatedFat,
     'saturated fat',
     () => 0.5
@@ -282,7 +283,7 @@ const validateNumericClaims = (text, nutrition) => {
 
   // Total fat (g / grams) — ignore saturated/trans fat phrases
   const fatErrA = checkMatches(
-    /(?<!saturated\s+)(?<!sat\s+)(?<!trans\s+)\b(?:total\s+)?fat\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
+    new RegExp(`(?<!saturated\\s+)(?<!sat\\s+)(?<!trans\\s+)\\b(?:total\\s+)?fat\\s*${sep}(\\d+(?:\\.\\d+)?)\\s*(?:g|grams?)\\b`, 'gi'),
     nutrition?.fat,
     'total fat',
     () => 0.5
@@ -298,7 +299,7 @@ const validateNumericClaims = (text, nutrition) => {
 
   // Fiber (g / grams)
   const fibErrA = checkMatches(
-    /(?:dietary\s+)?fib(?:er|re)\s*(?:is|are|of|at|:|=|~|about|around)?\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/gi,
+    new RegExp(`(?:dietary\\s+)?fib(?:er|re)\\s*${sep}(\\d+(?:\\.\\d+)?)\\s*(?:g|grams?)\\b`, 'gi'),
     nutrition?.fiber,
     'fiber',
     () => 0.5
@@ -334,7 +335,7 @@ const stripUnsupportedClaimsFromName = (rawName) => {
   let cleaned = rawName
     .replace(/\([^)]*(?:\d+\s*(?:kcal|cals?|calories?|g|grams?|mg|milligrams?|%)|sugar|sodium|salt|fat|protein|fib(?:er|re)|less|lower|fewer|reduced|more|higher|healthier)[^)]*\)/gi, '')
     .replace(/\b\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher)\s+(?:total\s+|added\s+|sat(?:urated)?\s+)?(?:sugars?|sodium|salt|fat|calories?|protein|fib(?:er|re))?\b/gi, '')
-    .replace(/\b\d+(?:\.\d+)?\s*(?:kcal|cals?|calories?|g|grams?|mg|milligrams?)\s*(?:of\s+)?(?:total\s+|added\s+|sat(?:urated)?\s+)?(?:sugars?|sodium|salt|fat|calories?|protein|fib(?:er|re))?\b/gi, '')
+    .replace(/\b\d+(?:\.\d+)?\s*[-]?\s*(?:kcal|cals?|calories?|g|grams?|mg|milligrams?)\s*(?:of\s+)?(?:total\s+|added\s+|sat(?:urated)?\s+)?(?:sugars?|sodium|salt|fat|calories?|protein|fib(?:er|re))?\b/gi, '')
     .replace(/\b(?:much\s+healthier|healthier(?:\s+(?:option|choice|alternative|swap|pick))?|better\s+for\s+you|better\s+choice|(?:less|lower|reduced)\s+(?:added\s+)?sugars?|(?:no\s+(?:added\s+)?|zero[- ]?)sugar|sugar[- ]?free|(?:less|lower|reduced|low)\s+(?:sodium|salt)|salt[- ]?free|(?:less|lower|reduced)\s+(?:total\s+|sat(?:urated)?\s+)?fat|fat[- ]?free|(?:fewer|less|lower|reduced)\s+calories|(?:zero[- ]?|calorie[- ]?free)|(?:more|higher)\s+(?:protein|fib(?:er|re)))\b/gi, '')
     .replace(/\b(?:with|only|just|approx\.?|about|under|and|contains|provides)\s*$/i, '')
     .replace(/^\s*(?:with|and|for)\b\s*/i, '')
@@ -370,7 +371,10 @@ const validateAlternativeEntry = (item, scannedNutrition = null, productContextT
     return null;
   }
 
-  const rawReason = cleanText(item.reason || item.description);
+  const rawReason = cleanText(item.reason || item.description || item.summary || item.nutritionSummary);
+  const allAltProseFields = [rawName, item.reason, item.description, item.summary, item.nutritionSummary]
+    .map(cleanText)
+    .filter(Boolean);
   const altNutrition = item.verifiedNutrition || null;
   const hasVerifiedAltNutrition = Boolean(
     altNutrition &&
@@ -386,7 +390,7 @@ const validateAlternativeEntry = (item, scannedNutrition = null, productContextT
     scannedNutrition.basis === altNutrition.basis
   );
 
-  const combinedText = `${rawName} ${rawReason}`.trim();
+  const combinedText = [...new Set(allAltProseFields)].join(' ').trim();
   const standaloneNumErr = validateNumericClaims(combinedText, hasVerifiedAltNutrition ? altNutrition : null);
   const hasAnyStandaloneNumberClaim = Boolean(validateNumericClaims(combinedText, null));
 
