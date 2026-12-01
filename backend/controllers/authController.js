@@ -10,12 +10,6 @@ const { isConnected, connectDB } = require('../config/db');
 // ============================================
 exports.register = async (req, res) => {
   try {
-    // ✅ Check DB connection first
-    if (!isConnected()) {
-      console.log('⚠️ DB not connected, reconnecting...');
-      await connectDB(3, 2000);
-    }
-
     const { name, email, password } = req.body || {};
 
     if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !email.trim() || typeof password !== 'string') {
@@ -33,20 +27,26 @@ exports.register = async (req, res) => {
       });
     }
 
+    // Validate password length
+    if (password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        error: 'Password must be at least 6 characters'
+      });
+    }
+
+    // ✅ Check DB connection
+    if (!isConnected()) {
+      console.log('⚠️ DB not connected, reconnecting...');
+      await connectDB(3, 2000);
+    }
+
     // Check if user already exists
     const userExists = await User.findOne({ email: normalizedEmail });
     if (userExists) {
       return res.status(400).json({
         success: false,
         error: 'Email already registered. Please login.'
-      });
-    }
-
-    // Validate password length
-    if (password.length < 6) {
-      return res.status(400).json({
-        success: false,
-        error: 'Password must be at least 6 characters'
       });
     }
 
@@ -94,12 +94,6 @@ exports.register = async (req, res) => {
 // ============================================
 exports.login = async (req, res) => {
   try {
-    // ✅ Check DB connection first
-    if (!isConnected()) {
-      console.log('⚠️ DB not connected, reconnecting...');
-      await connectDB(3, 2000);
-    }
-
     const { email, password } = req.body || {};
 
     if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
@@ -107,6 +101,12 @@ exports.login = async (req, res) => {
         success: false,
         error: 'Please provide email and password'
       });
+    }
+
+    // ✅ Check DB connection
+    if (!isConnected()) {
+      console.log('⚠️ DB not connected, reconnecting...');
+      await connectDB(3, 2000);
     }
 
     // Find user with password

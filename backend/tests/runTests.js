@@ -6,6 +6,9 @@ const barcodeService = require('../services/barcodeService');
 const analysisService = require('../services/analysisService');
 const ocrService = require('../services/ocrService');
 const groqService = require('../services/groqService');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const { protect } = require('../middleware/auth');
+const authController = require('../controllers/authController');
 const offFixtures = require('./fixtures/off_products.json');
 
 const RUN_LIVE = process.argv.includes('--live') || process.env.LIVE_TESTS === '1';
@@ -248,11 +251,20 @@ async function main() {
       const analysis = analysisService.analyzeIngredients(
         formatted.ingredients,
         ['diabetes', 'high bp', 'cholesterol', 'weight loss', 'heart problems'],
-        n
+        n,
+        { name: formatted.name, categories: formatted.categories, servingSize: n.servingSize }
       );
       assert.strictEqual(analysis.success, true);
       assert.ok(analysis.score >= 1.0 && analysis.score <= 10.0);
       assert.ok(analysis.scoreBreakdown && Array.isArray(analysis.scoreBreakdown.penalties));
+
+      if (barcode === '8901719134852') {
+        assert.strictEqual(formatted.dataQuality.hasSuspiciousValues, true, 'Parle-G 3.4 kcal must be flagged as suspicious');
+      }
+      if (barcode === '8901764012600' || barcode === '8902080104581') {
+        assert.strictEqual(analysis.scoreBreakdown.productType, 'beverage');
+        assert.strictEqual(analysis.score, 3.0);
+      }
 
       const fallbackExp = groqService.getFallbackExplanation(formatted.ingredients, analysis, {
         name: formatted.name,
@@ -267,17 +279,33 @@ async function main() {
     });
   }
 
-  // =========================================================================
-  // D. OCR NORMALIZATION & EXTRACTION TESTS
-  // =========================================================================
-  console.log('\n📷 D. OCR Processing & Extraction Tests');
+  await test('Barcode product missing ingredients still preserves valid nutritional information and dataQuality', () => {
+    const formatted = barcodeService.formatProductData({
+      product_name: 'Test Oats Pack',
+      brands: 'Test Brand',
+      nutrition_data_per: '100g',
+      nutriments: { 'energy-kcal_100g': 380, proteins_100g: 12, sugars_100g: 1, fiber_100g: 10 }
+    }, '0000000000001');
+    assert.strictEqual(formatted.hasIngredients, false);
+    assert.strictEqual(formatted.nutrition.calories, 380);
+    assert.strictEqual(formatted.nutrition.protein, 12);
+    assert.strictEqual(formatted.nutrition.saturatedFat, null);
+  });
 
-  await test('OCR normalization preserves words like Oil, Salt, Iodised, Palm without global O->0 / l->1 corruption', () => {
-    const raw = 'Ingredients: Refined Wheat Flour (Maida), Palm Oil, Sugar, Iodised Salt.\nNutrition Facts per 100g:\nEnergy: 45O kcal\nSugars: 2l.5g\nSodium: 32Omg\nSaturated Fat: 6.Og';
+  // =========================================================================
+  // D. OCR NORMALIZATION, SEPARATION & BASIS TESTS (ALL 10 CASES)
+  // =========================================================================
+  console.log('\n📷 D. OCR Processing, Separation & Basis Tests');
+
+  await test('OCR 1: Ingredient section detected across multi-line block and separated from nutrition table', () => {
+    const raw = 'Ingredients: Refined Wheat Flour (Maida),\nPalm Oil, Sugar, Iodised Salt.\nNutrition Facts per 100g:\nEnergy: 45O kcal\nSugars: 2l.5g\nSodium: 32Omg\nSaturated Fat: 6.Og';
     const processed = ocrService.processOcrText(raw, null);
     assert.strictEqual(processed.success, true);
-    assert.ok(processed.extractedText.includes('Palm Oil'));
-    assert.ok(processed.extractedText.includes('Iodised Salt'));
+    assert.strictEqual(processed.ingredientsFound, true);
+    assert.strictEqual(processed.ingredientsUncertain, false);
+    assert.ok(processed.ingredientsText.includes('Palm Oil'));
+    assert.ok(processed.ingredientsText.includes('Iodised Salt'));
+    assert.ok(!processed.ingredientsText.includes('450 kcal'), 'Ingredients must not absorb nutrition table');
     assert.strictEqual(processed.rawText, raw);
     assert.strictEqual(processed.confidence, null, 'Must never fabricate OCR confidence');
     assert.strictEqual(processed.extractedNutrition.calories, 450);
@@ -286,6 +314,84 @@ async function main() {
     assert.strictEqual(processed.extractedNutrition.saturatedFat, 6);
     assert.strictEqual(processed.extractedNutrition.fiber, null, 'Missing fiber must remain null');
     assert.strictEqual(processed.extractedNutrition.basis, 'per_100g');
+  });
+
+  await test('OCR 2: Pure Nutrition Facts table is NOT treated as an ingredient list', () => {
+    const raw = 'Nutrition Facts\nPer 100 g\nEnergy: 420 kcal\nTotal Fat: 15 g\nSaturated Fat: 6 g\nTotal Sugars: 18 g\nProtein: 7 g\nSodium: 450 mg';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.ingredientsFound, false);
+    assert.strictEqual(processed.ingredientsText, '');
+    assert.strictEqual(processed.extractedNutrition.calories, 420);
+    assert.strictEqual(processed.extractedNutrition.sugar, 18);
+  });
+
+  await test('OCR 3: Multiple nutrition columns (Per 100g vs Per Serving) map separately without mixing', () => {
+    const raw = 'Ingredients: Whole Wheat Flour, Oats, Sugar, Salt.\nNutrition Information\nNutrient | Per 100g | Per Serving (30g)\nEnergy 400 kcal 120 kcal\nTotal Sugars 20 g 6 g\nProtein 10 g 3 g\nSodium 500 mg 150 mg';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.success, true);
+    assert.strictEqual(processed.extractedNutrition.basis, 'per_100g');
+    assert.strictEqual(processed.extractedNutrition.calories, 400);
+    assert.strictEqual(processed.extractedNutrition.sugar, 20);
+    assert.strictEqual(processed.extractedNutrition.protein, 10);
+    assert.strictEqual(processed.extractedNutrition.sodium, 500);
+    assert.ok(processed.extractedNutrition.servingNutrition);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.calories, 120);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.sugar, 6);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.protein, 3);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.sodium, 150);
+  });
+
+  await test('OCR 4: Reversed multi-column (Per Serving | Per 100g) maps each value to its correct basis', () => {
+    const raw = 'Ingredients: Wheat Flour, Sugar, Milk Solids.\nPer Serving   Per 100g\nEnergy 135 kcal 450 kcal\nSugars 7.5 g 25 g';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.extractedNutrition.calories, 450);
+    assert.strictEqual(processed.extractedNutrition.sugar, 25);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.calories, 135);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.sugar, 7.5);
+  });
+
+  await test('OCR 5: Per-serving-only label keeps servingNutrition separate and leaves per-100g fields null', () => {
+    const raw = 'Ingredients: Rolled Oats, Almonds, Honey.\nNutrition Facts per serving\nEnergy: 160 kcal\nSugars: 6 g\nProtein: 5 g';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.extractedNutrition.basis, 'per_serving');
+    assert.strictEqual(processed.extractedNutrition.calories, null);
+    assert.strictEqual(processed.extractedNutrition.sugar, null);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.calories, 160);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.sugar, 6);
+    assert.strictEqual(processed.extractedNutrition.servingNutrition.protein, 5);
+  });
+
+  await test('OCR 6: Per-100-ml liquid label sets basis=per_100ml accurately', () => {
+    const raw = 'Ingredients: Carbonated Water, Sugar, Colour (150d).\nNutrition per 100 ml\nEnergy: 44 kcal\nSugars: 10.6 g';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.extractedNutrition.basis, 'per_100ml');
+    assert.strictEqual(processed.extractedNutrition.calories, 44);
+    assert.strictEqual(processed.extractedNutrition.sugar, 10.6);
+  });
+
+  await test('OCR 7: Missing ingredient heading filters nutrition lines and flags ingredientsUncertain=true', () => {
+    const raw = 'Wheat Flour, Sugar, Palm Oil, Salt, Emulsifier\nPer 100 g\nEnergy: 460 kcal';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.success, true);
+    assert.strictEqual(processed.ingredientsFound, true);
+    assert.strictEqual(processed.ingredientsUncertain, true);
+    assert.ok(!processed.ingredientsText.includes('460 kcal'));
+  });
+
+  await test('OCR 8 & 9: Zero nutrient values preserved as 0 while missing stay null', () => {
+    const raw = 'Ingredients: Carbonated Water, Sugar.\nNutrition per 100 ml\nTotal Fat: 0 g\nSodium: 0 mg';
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.extractedNutrition.fat, 0);
+    assert.strictEqual(processed.extractedNutrition.sodium, 0);
+    assert.strictEqual(processed.extractedNutrition.protein, null);
+    assert.ok(processed.missingFields.includes('protein'));
+  });
+
+  await test('OCR 10: Invalid/unreadable OCR output fails cleanly without fabricating data', () => {
+    const badShort = ocrService.processOcrText('abc 123', null);
+    assert.strictEqual(badShort.success, false);
+    const nonFood = ocrService.processOcrText('Thank you for shopping at our store today. Visit again soon!', null);
+    assert.strictEqual(nonFood.success, false);
   });
 
   await test('OCR derives sodium from Salt (g) when Sodium is absent and flags sodiumDerived=true', () => {
@@ -298,9 +404,9 @@ async function main() {
   });
 
   // =========================================================================
-  // E. AI INTEGRATION & FAILOVER TESTS (DETERMINISTIC + OPTIONAL LIVE)
+  // E. AI HALLUCINATION, VALIDATION & FAILOVER TESTS
   // =========================================================================
-  console.log('\n🤖 E. Groq Integration, Validation & Failover Tests');
+  console.log('\n🤖 E. Groq Integration, Hallucination Guards & Failover Tests');
 
   await test('Configured models match exact primary and fallback specification', () => {
     const models = groqService.getConfiguredModels();
@@ -308,21 +414,119 @@ async function main() {
     assert.deepStrictEqual(models.slice(1), ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b']);
   });
 
-  await test('Rejects AI response mentioning palm oil when palm oil is absent from facts', () => {
-    const badJson = JSON.stringify({
-      summary: 'This drink contains palm oil and high sugar which can impact heart health.',
+  await test('Rejects AI response fabricating sugar/protein/sodium when those nutrients are null', () => {
+    const fabricated = JSON.stringify({
+      summary: 'This snack provides 25.5 g sugar, 6.9 g protein, and 74 mg sodium per 100g.',
       harmfulDetails: [],
       goodDetails: [],
       alternatives: []
     });
     const res = groqService.parseAndValidateAiResponse(
-      badJson,
-      'Carbonated water, sugar, colour (150d)',
-      { score: 4.0, harmfulIngredients: ['artificial colors'], goodIngredients: [] },
-      { name: 'Cola', nutrition: { sugar: 10.6, sodium: 8.5 } }
+      fabricated,
+      'Wheat flour, sugar, vegetable oil',
+      { score: 4.5, harmfulIngredients: ['high sugar'], goodIngredients: [] },
+      { name: 'Snack', nutrition: { sugar: null, protein: null, sodium: null, calories: null, saturatedFat: null } }
     );
     assert.strictEqual(res.valid, false);
-    assert.ok(res.reason.includes('palm oil'));
+    assert.ok(/invented sugar/i.test(res.reason));
+  });
+
+  await test('Rejects AI response with mismatched sugar (claims 25.5 g when verified sugar is 9.2 g)', () => {
+    const mismatched = JSON.stringify({
+      summary: 'This cereal provides 378 kcal and contains 25.5 g sugar per 100 g.',
+      harmfulDetails: [],
+      goodDetails: [],
+      alternatives: []
+    });
+    const res = groqService.parseAndValidateAiResponse(
+      mismatched,
+      'Corn grits, sugar, salt',
+      { score: 4.3, harmfulIngredients: [], goodIngredients: [] },
+      { name: 'Corn Flakes', nutrition: { sugar: 9.2, calories: 378, protein: 6.7, sodium: null, saturatedFat: 0.6 } }
+    );
+    assert.strictEqual(res.valid, false);
+    assert.ok(/mismatched sugar/i.test(res.reason));
+  });
+
+  await test('Rejects AI response fabricating unavailable saturated fat, calories, protein, or sodium', () => {
+    const missingSatFat = JSON.stringify({
+      summary: 'This drink contains 4 g saturated fat per 100 ml.',
+      harmfulDetails: [],
+      goodDetails: [],
+      alternatives: []
+    });
+    const r1 = groqService.parseAndValidateAiResponse(
+      missingSatFat,
+      'Carbonated water, sugar',
+      { score: 3.0, harmfulIngredients: [], goodIngredients: [] },
+      { name: 'Cola', nutrition: { calories: 44, sugar: 10.6, saturatedFat: null } }
+    );
+    assert.strictEqual(r1.valid, false);
+
+    const missingSodium = JSON.stringify({
+      summary: 'Contains 350 mg sodium and 12 g protein per 100 g.',
+      harmfulDetails: [],
+      goodDetails: [],
+      alternatives: []
+    });
+    const r2 = groqService.parseAndValidateAiResponse(
+      missingSodium,
+      'Corn grits, sugar',
+      { score: 5.5, harmfulIngredients: [], goodIngredients: [] },
+      { name: 'Cereal', nutrition: { calories: 378, sugar: 9.2, sodium: null, protein: null } }
+    );
+    assert.strictEqual(r2.valid, false);
+  });
+
+  await test('Rejects AI response claiming unverified palm oil, preservatives, or artificial colours', () => {
+    const palmClaim = JSON.stringify({
+      summary: 'This drink contains palm oil which can raise cholesterol.',
+      harmfulDetails: [],
+      goodDetails: [],
+      alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        palmClaim,
+        'Carbonated water, sugar',
+        { score: 4.0, harmfulIngredients: [], goodIngredients: [] },
+        { name: 'Soda', nutrition: { sugar: 10.6, sodium: 8.5 } }
+      ).valid,
+      false
+    );
+
+    const presClaim = JSON.stringify({
+      summary: 'Contains chemical preservatives and artificial colours that should be avoided.',
+      harmfulDetails: [],
+      goodDetails: [],
+      alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        presClaim,
+        'Rolled oats, almonds',
+        { score: 8.2, harmfulIngredients: [], goodIngredients: ['whole grains', 'nuts & seeds'] },
+        { name: 'Oats', nutrition: { sugar: 1, sodium: 10 } }
+      ).valid,
+      false
+    );
+  });
+
+  await test('Sanitizes unsupported comparative claims in AI alternatives', () => {
+    const withComparativeAlt = JSON.stringify({
+      summary: 'This noodle pack is high in sodium at 468.8 mg per 100 g and contains palm oil.',
+      harmfulDetails: ['Contains 468.8 mg sodium and palm oil.'],
+      goodDetails: [],
+      alternatives: [{ name: 'Whole-Wheat Noodles', reason: 'Contains 50% less sodium and lower sugar' }]
+    });
+    const res = groqService.parseAndValidateAiResponse(
+      withComparativeAlt,
+      'Refined wheat flour, palm oil, salt',
+      { score: 2.2, harmfulIngredients: ['palm oil', 'refined flour'], goodIngredients: [] },
+      { name: 'Noodles', nutrition: { sugar: 2.2, sodium: 468.8 } }
+    );
+    assert.strictEqual(res.valid, true);
+    assert.ok(!/50% less|lower sugar/i.test(res.data.alternatives[0].description));
   });
 
   await test('Rejects AI response claiming high sugar when verified sugar <= 5g', () => {
@@ -339,7 +543,7 @@ async function main() {
       { name: 'Amul Taaza', nutrition: { sugar: 4.7, sodium: 40 } }
     );
     assert.strictEqual(res.valid, false);
-    assert.ok(res.reason.includes('high sugar'));
+    assert.ok(res.reason.includes('sugar'));
   });
 
   await test('Sequential failover: Primary -> Fallback 1 -> Fallback 2 -> Deterministic Fallback', async () => {
@@ -359,8 +563,8 @@ async function main() {
               choices: [{
                 message: {
                   content: JSON.stringify({
-                    summary: 'This noodle pack is high in sodium and refined flour, making it best as an occasional meal.',
-                    harmfulDetails: ['Contains 468.8mg sodium per 100g and palm oil.'],
+                    summary: 'This noodle pack contains 468.8 mg sodium per 100 g and refined flour, making it best as an occasional meal.',
+                    harmfulDetails: ['Contains 468.8 mg sodium per 100 g and palm oil.'],
                     goodDetails: [],
                     alternatives: [{ name: 'Whole-Wheat Atta Noodles', reason: 'General noodle suggestion; compare sodium and oil on the pack.' }]
                   })
@@ -383,7 +587,6 @@ async function main() {
     assert.strictEqual(res.modelUsed, 'qwen/qwen3.8-27b');
     assert.ok(res.summary.includes('sodium'));
 
-    // Also test full deterministic fallback when all 3 fail
     const failingClient = {
       chat: { completions: { create: async () => { throw new Error('Provider down'); } } }
     };
@@ -397,13 +600,67 @@ async function main() {
     assert.ok(fallbackRes.summary.length > 20);
   });
 
+  // =========================================================================
+  // F. SECURITY, VALIDATION & RATE-LIMITING TESTS
+  // =========================================================================
+  console.log('\n🔐 F. Security, Auth Validation & Rate-Limiting Tests');
+
+  await test('Rate limiter enforces 429 after max requests in window', () => {
+    const limiter = createRateLimiter({ windowMs: 60000, max: 2, message: 'Rate limited' });
+    const req = { baseUrl: '/api/test', ip: '127.0.0.99', headers: {} };
+    let nextCount = 0;
+    let statusCode = null;
+    const res = {
+      setHeader: () => {},
+      status: (c) => { statusCode = c; return { json: () => {} }; }
+    };
+    limiter(req, res, () => { nextCount++; });
+    limiter(req, res, () => { nextCount++; });
+    limiter(req, res, () => { nextCount++; });
+    assert.strictEqual(nextCount, 2);
+    assert.strictEqual(statusCode, 429);
+  });
+
+  await test('Auth protect middleware rejects missing/invalid Bearer token with 401', async () => {
+    let statusCode = null;
+    let body = null;
+    const res = { status: (c) => { statusCode = c; return { json: (b) => { body = b; } }; } };
+    await protect({ headers: {} }, res, () => {});
+    assert.strictEqual(statusCode, 401);
+    assert.strictEqual(body.success, false);
+  });
+
+  await test('Auth controller login and register reject missing credentials with 400 (not 500 crash)', async () => {
+    let loginStatus = null;
+    const loginRes = { status: (c) => { loginStatus = c; return { json: () => {} }; } };
+    await authController.login({ body: {} }, loginRes);
+    assert.strictEqual(loginStatus, 400);
+
+    let regStatus = null;
+    const regRes = { status: (c) => { regStatus = c; return { json: () => {} }; } };
+    await authController.register({ body: {} }, regRes);
+    assert.strictEqual(regStatus, 400);
+  });
+
   if (RUN_LIVE) {
-    console.log('\n🌐 F. Live Groq Model Verification (Primary + Fallbacks)');
+    console.log('\n🌐 G. Live API Verification (Open Food Facts + Groq Primary & Fallbacks)');
+    await test('Live Open Food Facts lookup succeeds for 8901058901511 (Maggi)', async () => {
+      const liveProd = await barcodeService.getProductByBarcode('8901058901511');
+      assert.strictEqual(liveProd.success, true);
+      assert.strictEqual(liveProd.hasIngredients, true);
+      assert.strictEqual(liveProd.nutrition.calories, 427);
+      assert.strictEqual(liveProd.nutrition.sodium, 468.8);
+    });
+
     for (const modelId of groqService.getConfiguredModels()) {
       await test(`Live Groq structured JSON call succeeds with ${modelId}`, async () => {
         const maggi = offFixtures['8901058901511'].found;
         const formatted = barcodeService.formatProductData(maggi, '8901058901511');
-        const analysis = analysisService.analyzeIngredients(formatted.ingredients, ['high bp'], formatted.nutrition);
+        const analysis = analysisService.analyzeIngredients(formatted.ingredients, ['high bp'], formatted.nutrition, {
+          name: formatted.name,
+          categories: formatted.categories,
+          servingSize: formatted.nutrition.servingSize
+        });
         const res = await groqService.getGroqExplanation(
           formatted.ingredients,
           analysis,
@@ -416,7 +673,7 @@ async function main() {
       });
     }
   } else {
-    console.log('\nℹ️  Live Groq API tests skipped (run `npm run test:live` to execute live model calls).');
+    console.log('\nℹ️  Live API tests skipped (run `npm run test:live` to execute live OFF + Groq calls).');
   }
 
   console.log('\n====================================================');

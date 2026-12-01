@@ -72,7 +72,7 @@ router.post('/analyze', handleUpload, async (req, res) => {
     console.log('OCR Success. Text length:', ocrResult.extractedText.length);
     
     console.log('Analyzing ingredients...');
-    const ingredientsForAnalysis = ocrResult.ingredientsText || ocrResult.extractedText;
+    const ingredientsForAnalysis = ocrResult.ingredientsFound ? ocrResult.ingredientsText : '';
     const analysis = analysisService.analyzeIngredients(
       ingredientsForAnalysis,
       healthConditions,
@@ -93,7 +93,14 @@ router.post('/analyze', handleUpload, async (req, res) => {
       analysis,
       {
         nutrition: ocrResult.extractedNutrition,
-        dataSource: 'ocr.space'
+        dataSource: 'ocr.space',
+        ocrMeta: {
+          ingredientsFound: ocrResult.ingredientsFound,
+          ingredientsUncertain: ocrResult.ingredientsUncertain,
+          ingredientExtractionMethod: ocrResult.ingredientExtractionMethod,
+          basisUncertain: Boolean(ocrResult.extractedNutrition?.basisUncertain),
+          ambiguousFields: ocrResult.extractedNutrition?.ambiguousFields || []
+        }
       }
     );
     
@@ -111,6 +118,9 @@ router.post('/analyze', handleUpload, async (req, res) => {
         scoreBreakdown: analysis.scoreBreakdown,
         extractedText: ocrResult.extractedText,
         rawText: ocrResult.rawText,
+        ingredientsText: ocrResult.ingredientsText,
+        ingredientsFound: ocrResult.ingredientsFound,
+        ingredientsUncertain: ocrResult.ingredientsUncertain,
         extractedNutrition: ocrResult.extractedNutrition,
         missingFields: ocrResult.missingFields || [],
         ocrConfidence: ocrResult.confidence,
@@ -200,11 +210,10 @@ router.post('/barcode', async (req, res) => {
       });
     }
 
-    // NEW: Check if ingredients are missing
+    // NEW: Check if ingredients are missing (still return available valid nutrition & dataQuality)
     if (product.hasIngredients === false) {
       console.log('⚠️ Ingredients missing for product:', product.name);
       
-      // Return product info without analysis
       return res.json({
         success: false,
         error: 'ingredients_missing',
@@ -216,7 +225,9 @@ router.post('/barcode', async (req, res) => {
           barcode: product.barcode,
           image: product.image,
           ingredients: '',
-          nutrition: {}
+          nutrition: product.nutrition || {},
+          dataQuality: product.dataQuality || null,
+          source: product.source || 'Open Food Facts'
         }
       });
     }
@@ -233,7 +244,12 @@ router.post('/barcode', async (req, res) => {
     const analysis = analysisService.analyzeIngredients(
       product.ingredients || '',
       safeConditions,
-      product.nutrition
+      product.nutrition,
+      {
+        name: product.name,
+        categories: product.categories,
+        servingSize: product.nutrition?.servingSize
+      }
     );
     
     const productInfo = {
@@ -310,6 +326,7 @@ router.post('/barcode', async (req, res) => {
         image: product.image,
         ingredients: product.ingredients,
         nutrition: product.nutrition,
+        dataQuality: product.dataQuality || null,
         summary: product.summary,
         source: product.source || 'Open Food Facts'
       },

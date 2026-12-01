@@ -203,7 +203,7 @@ async function resetPassword(token, newPassword) {
     submitBtn.disabled = true;
 
     try {
-        console.log('🔐 Attempting password reset with token:', token);
+        console.log('🔐 Attempting password reset...');
 
         const response = await fetch(`${API_URL}/auth/reset-password/${token}`, {
             method: 'POST',
@@ -1293,15 +1293,84 @@ async function searchBarcodeManual() {
     await fetchProductByBarcode(barcode);
 }
 
+function renderNutritionCardHtml(nutrition) {
+    if (!nutrition || typeof nutrition !== 'object') return '';
+    const basisText = nutrition.basisLabel && nutrition.basis !== 'unknown'
+        ? `<span style="font-size: 12px; color: #666; font-weight: normal;">(${escapeHtml(nutrition.basisLabel)})</span>`
+        : `<span style="font-size: 12px; color: #888; font-weight: normal;">(reference basis unknown)</span>`;
+    let nutritionHtml = `
+        <div class="info-card">
+            <h4><i class="fas fa-chart-bar"></i> Nutrition Information ${basisText}</h4>
+            <div style="margin-top: 12px;">
+    `;
+
+    const nutritionItems = [
+        { key: 'calories', icon: '🔥', label: 'Energy', unit: 'kcal' },
+        { key: 'sugar', icon: '🍬', label: 'Sugars', unit: 'g' },
+        { key: 'sodium', icon: '🧂', label: 'Sodium', unit: 'mg', note: nutrition.sodiumDerived ? ' (derived from salt)' : '' },
+        { key: 'fat', icon: '🥑', label: 'Total Fat', unit: 'g' },
+        { key: 'saturatedFat', icon: '🥩', label: 'Saturated Fat', unit: 'g' },
+        { key: 'protein', icon: '💪', label: 'Protein', unit: 'g' },
+        { key: 'fiber', icon: '🌾', label: 'Fiber', unit: 'g' },
+        { key: 'carbohydrates', icon: '🍞', label: 'Carbohydrates', unit: 'g' }
+    ];
+
+    let anyAvailable = false;
+    nutritionItems.forEach(item => {
+        const val = nutrition[item.key];
+        const isAvailable = typeof val === 'number' && Number.isFinite(val);
+        if (isAvailable) anyAvailable = true;
+        const valueHtml = isAvailable
+            ? `<strong>${val}</strong> ${item.unit}${item.note ? `<small style="color:#666;">${item.note}</small>` : ''}`
+            : `<span style="color: #999; font-style: italic;">Unavailable</span>`;
+        nutritionHtml += `
+            <div style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #f0f0f0;">
+                <span>${item.icon} ${item.label}</span>
+                <span>${valueHtml}</span>
+            </div>
+        `;
+    });
+
+    nutritionHtml += '</div></div>';
+    if (anyAvailable) return nutritionHtml;
+
+    return `
+        <div class="info-card">
+            <h4><i class="fas fa-chart-bar"></i> Nutrition Information</h4>
+            <p style="font-size: 14px; color: #777; margin: 8px 0 0 0;">Numeric nutrient values are not available for this product.</p>
+        </div>
+    `;
+}
+
+function renderDataQualityNoticeHtml(dataQuality) {
+    if (!dataQuality || (!dataQuality.hasSuspiciousValues && !dataQuality.isIncomplete)) return '';
+    const notes = [];
+    if (Array.isArray(dataQuality.suspiciousFlags)) {
+        dataQuality.suspiciousFlags.forEach(f => {
+            if (f && f.message) notes.push(escapeHtml(f.message));
+        });
+    }
+    if (dataQuality.isIncomplete && Array.isArray(dataQuality.incompleteFields) && dataQuality.incompleteFields.length > 0) {
+        notes.push(`Missing upstream fields: ${escapeHtml(dataQuality.incompleteFields.join(', '))}.`);
+    }
+    if (notes.length === 0) return '';
+    return `
+        <div class="info-card" style="background: #fffbeb; border-left: 4px solid #F59E0B;">
+            <h4 style="color: #B45309;"><i class="fas fa-info-circle"></i> Database Data-Quality Notice</h4>
+            ${notes.map(n => `<p style="font-size: 13px; color: #555; margin: 6px 0 0 0;">${n}</p>`).join('')}
+        </div>
+    `;
+}
+
 function displayIngredientsMissingUI(product) {
     const resultContent = document.getElementById('barcodeResultContent');
     
     let html = `
         <div class="product-header" style="background: linear-gradient(135deg, #fff3e0, #ffe0b2); padding: 16px; border-radius: 12px; margin-bottom: 16px; border: 2px solid #F59E0B;">
-            ${product.image ? `<img src="${product.image}" alt="${product.name}" style="max-width: 100px; max-height: 100px; object-fit: contain; display: block; margin: 0 auto 8px; border-radius: 8px;">` : ''}
-            <h3 style="text-align: center; margin: 8px 0 4px; font-size: 20px; color: #B45309;">${product.name || 'Unknown Product'}</h3>
-            ${product.brand ? `<p style="text-align: center; color: #555; font-size: 15px; margin: 0;">🏷️ ${product.brand}</p>` : ''}
-            ${product.barcode ? `<p style="text-align: center; color: #888; font-size: 12px; margin: 4px 0 0;">📦 Barcode: ${product.barcode}</p>` : ''}
+            ${product.image ? `<img src="${escapeHtml(product.image)}" alt="${escapeHtml(product.name)}" style="max-width: 100px; max-height: 100px; object-fit: contain; display: block; margin: 0 auto 8px; border-radius: 8px;">` : ''}
+            <h3 style="text-align: center; margin: 8px 0 4px; font-size: 20px; color: #B45309;">${escapeHtml(product.name || 'Unknown Product')}</h3>
+            ${product.brand ? `<p style="text-align: center; color: #555; font-size: 15px; margin: 0;">🏷️ ${escapeHtml(product.brand)}</p>` : ''}
+            ${product.barcode ? `<p style="text-align: center; color: #888; font-size: 12px; margin: 4px 0 0;">📦 Barcode: ${escapeHtml(product.barcode)}</p>` : ''}
         </div>
         
         <div class="info-card" style="background: #fff8e1; border: 2px solid #F59E0B;">
@@ -1331,6 +1400,13 @@ function displayIngredientsMissingUI(product) {
             </div>
         </div>
     `;
+
+    if (product.nutrition) {
+        html += renderNutritionCardHtml(product.nutrition);
+    }
+    if (product.dataQuality) {
+        html += renderDataQualityNoticeHtml(product.dataQuality);
+    }
     
     resultContent.innerHTML = html;
 }
@@ -1469,8 +1545,18 @@ function renderBreakdownSectionHtml(nutrition) {
     return html;
 }
 
-function renderAlternativesSectionHtml(alternatives) {
-    if (!alternatives || alternatives.length === 0) return '';
+function renderAlternativesSectionHtml(alternatives, score = null) {
+    if (!alternatives || alternatives.length === 0) {
+        if (typeof score === 'number' && score < 7.5) {
+            return `
+                <div class="info-card" style="background: #f8f9fa;">
+                    <h4><i class="fas fa-star" style="color: #9AA79F;"></i> Healthier Alternatives</h4>
+                    <p style="font-size: 13px; color: #666; margin: 6px 0 0 0;">No reliable category alternative data is available for this product.</p>
+                </div>
+            `;
+        }
+        return '';
+    }
     let html = `
         <div class="info-card" style="border: 2px solid #16A34A; background: linear-gradient(135deg, #f0faf0, #e8f5e9); padding: 16px;">
             <h4 style="color: #16A34A; font-size: 16px;"><i class="fas fa-star" style="color: #FFD700;"></i> Healthier Alternatives <span style="font-size: 12px; color: #666; font-weight: normal;">— General Suggestions</span></h4>
@@ -1543,56 +1629,11 @@ function displayBarcodeResults(data) {
     `;
     
     if (product.nutrition) {
-        const nutrition = product.nutrition;
-        const basisText = nutrition.basisLabel && nutrition.basis !== 'unknown'
-            ? `<span style="font-size: 12px; color: #666; font-weight: normal;">(${escapeHtml(nutrition.basisLabel)})</span>`
-            : `<span style="font-size: 12px; color: #888; font-weight: normal;">(reference basis unknown)</span>`;
-        let nutritionHtml = `
-            <div class="info-card">
-                <h4><i class="fas fa-chart-bar"></i> Nutrition Information ${basisText}</h4>
-                <div style="margin-top: 12px;">
-        `;
-        
-        const nutritionItems = [
-            { key: 'calories', icon: '🔥', label: 'Energy', unit: 'kcal' },
-            { key: 'sugar', icon: '🍬', label: 'Sugars', unit: 'g' },
-            { key: 'sodium', icon: '🧂', label: 'Sodium', unit: 'mg', note: nutrition.sodiumDerived ? ' (derived from salt)' : '' },
-            { key: 'fat', icon: '🥑', label: 'Total Fat', unit: 'g' },
-            { key: 'saturatedFat', icon: '🥩', label: 'Saturated Fat', unit: 'g' },
-            { key: 'protein', icon: '💪', label: 'Protein', unit: 'g' },
-            { key: 'fiber', icon: '🌾', label: 'Fiber', unit: 'g' },
-            { key: 'carbohydrates', icon: '🍞', label: 'Carbohydrates', unit: 'g' }
-        ];
-        
-        let anyAvailable = false;
-        nutritionItems.forEach(item => {
-            const val = nutrition[item.key];
-            const isAvailable = typeof val === 'number' && Number.isFinite(val);
-            if (isAvailable) anyAvailable = true;
-            const valueHtml = isAvailable
-                ? `<strong>${val}</strong> ${item.unit}${item.note ? `<small style="color:#666;">${item.note}</small>` : ''}`
-                : `<span style="color: #999; font-style: italic;">Unavailable</span>`;
-            nutritionHtml += `
-                <div style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #f0f0f0;">
-                    <span>${item.icon} ${item.label}</span>
-                    <span>${valueHtml}</span>
-                </div>
-            `;
-        });
-        
-        nutritionHtml += '</div></div>';
-        if (anyAvailable) {
-            html += nutritionHtml;
-        } else {
-            html += `
-                <div class="info-card">
-                    <h4><i class="fas fa-chart-bar"></i> Nutrition Information</h4>
-                    <p style="font-size: 14px; color: #777; margin: 8px 0 0 0;">Numeric nutrient values are not available in Open Food Facts for this product.</p>
-                </div>
-            `;
-        }
-        
-        html += renderBreakdownSectionHtml(nutrition);
+        html += renderNutritionCardHtml(product.nutrition);
+        html += renderBreakdownSectionHtml(product.nutrition);
+    }
+    if (product.dataQuality) {
+        html += renderDataQualityNoticeHtml(product.dataQuality);
     }
     
     if (analysis && analysis.score !== undefined) {
@@ -1669,7 +1710,7 @@ function displayBarcodeResults(data) {
         `;
     }
     
-    html += renderAlternativesSectionHtml(explanation?.alternatives);
+    html += renderAlternativesSectionHtml(explanation?.alternatives, analysis?.score);
     
     resultContent.innerHTML = html;
 }
@@ -1754,14 +1795,37 @@ function displayResults(data) {
         html += `</div>`;
     }
 
+    if (analysis.ingredientsFound === false) {
+        html += `
+            <div class="info-card" style="background: #fffbeb; border-left: 4px solid #F59E0B;">
+                <h4 style="color: #B45309;"><i class="fas fa-info-circle"></i> Ingredients Not Isolated</h4>
+                <p style="font-size: 13px; color: #555; margin: 6px 0 0 0;">An ingredients list could not be reliably separated from the nutrition table on this image. Please capture a clearer photo of the Ingredients section.</p>
+            </div>
+        `;
+    } else if (analysis.ingredientsUncertain === true) {
+        html += `
+            <div class="info-card" style="background: #fffbeb; border-left: 4px solid #F59E0B;">
+                <h4 style="color: #B45309;"><i class="fas fa-info-circle"></i> OCR Extraction Notice</h4>
+                <p style="font-size: 13px; color: #555; margin: 6px 0 0 0;">Extracted without an explicit "Ingredients" heading; please double-check the label text.</p>
+            </div>
+        `;
+    }
+
     const ocrBreakdownHtml = renderBreakdownSectionHtml(analysis.extractedNutrition);
     if (ocrBreakdownHtml) {
+        html += renderNutritionCardHtml(analysis.extractedNutrition);
         html += ocrBreakdownHtml;
+    } else if (analysis.extractedNutrition?.servingNutrition) {
+        html += renderNutritionCardHtml({
+            ...analysis.extractedNutrition.servingNutrition,
+            basis: 'per_serving',
+            basisLabel: analysis.extractedNutrition.basisLabel || 'per serving'
+        });
     } else {
         html += `
             <div class="info-card" style="background: #f8f9fa;">
                 <h4><i class="fas fa-chart-pie"></i> Ingredient Breakdown</h4>
-                <p style="color: #666; font-size: 13px; margin: 8px 0 0 0;">Numeric nutrient values could not be extracted from this label image. Score and warnings are based on the extracted ingredients list.</p>
+                <p style="color: #666; font-size: 13px; margin: 8px 0 0 0;">Numeric nutrient values could not be reliably extracted from this label image. Score and warnings are based on the extracted ingredients list.</p>
             </div>
         `;
     }
@@ -1786,7 +1850,7 @@ function displayResults(data) {
         html += `</div>`;
     }
     
-    html += renderAlternativesSectionHtml(explanation.alternatives);
+    html += renderAlternativesSectionHtml(explanation.alternatives, realScore);
     
     resultContent.innerHTML = html;
 }
@@ -2699,7 +2763,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const tokenMatch = path.match(/\/reset-password\/([^\/\?\#]+)/);
     if (tokenMatch) {
         const token = tokenMatch[1].trim();
-        console.log('🔑 Reset token found:', token);
+        console.log('🔑 Reset token detected in URL');
         
         document.body.classList.add('reset-mode');
         console.log('✅ reset-mode class added to body');

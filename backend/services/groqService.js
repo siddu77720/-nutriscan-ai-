@@ -74,34 +74,51 @@ const buildStructuredFacts = (ingredientsText, analysisResult, productInfo = {})
   const formatNutrient = (val, unit) =>
     typeof val === 'number' && Number.isFinite(val) ? `${val} ${unit}` : 'not available';
 
-  const verifiedNutrition = nutrition
+  const nutrientFields = ['calories', 'sugar', 'sodium', 'fat', 'saturatedFat', 'protein', 'fiber', 'carbohydrates'];
+  const missingNutritionalFields = nutrition
+    ? nutrientFields.filter(k => typeof nutrition[k] !== 'number' || !Number.isFinite(nutrition[k]))
+    : nutrientFields;
+
+  const verifiedNumericalValues = nutrition
     ? {
         basis: nutrition.basisLabel || nutrition.basis || 'unknown',
         calories: formatNutrient(nutrition.calories, 'kcal'),
         sugar: formatNutrient(nutrition.sugar, 'g'),
         sodium: nutrition.sodium !== null && nutrition.sodium !== undefined
-          ? `${nutrition.sodium} mg${nutrition.sodiumDerived ? ' (derived from salt)' : ''}`
+          ? `${nutrition.sodium} mg`
           : 'not available',
         totalFat: formatNutrient(nutrition.fat, 'g'),
         saturatedFat: formatNutrient(nutrition.saturatedFat, 'g'),
         protein: formatNutrient(nutrition.protein, 'g'),
-        fiber: formatNutrient(nutrition.fiber, 'g')
+        fiber: formatNutrient(nutrition.fiber, 'g'),
+        carbohydrates: formatNutrient(nutrition.carbohydrates, 'g')
       }
     : null;
 
   return {
+    productName: productInfo.name || null,
+    brand: productInfo.brand || null,
     product: formatProductLabel(productInfo) || 'Scanned food product',
     categories: productInfo.categories || null,
     dataSource: productInfo.dataSource || 'ingredients_text',
     deterministicScore: `${analysisResult.score}/10`,
     rating: analysisResult.rating || null,
-    verifiedNutrition,
-    flaggedIngredients: analysisResult.harmfulIngredients || [],
-    beneficialIngredients: analysisResult.goodIngredients || [],
+    scoreBreakdown: analysisResult.scoreBreakdown || null,
+    verifiedNumericalValues,
+    derivedValues: {
+      sodiumDerivedFromSalt: Boolean(nutrition?.sodiumDerived)
+    },
+    servingNutrition: nutrition?.servingNutrition || null,
+    ingredientPresenceFlags: {
+      flaggedIngredients: analysisResult.harmfulIngredients || [],
+      beneficialIngredients: analysisResult.goodIngredients || []
+    },
+    missingNutritionalFields,
+    uncertainOcrInfo: productInfo.ocrMeta || null,
     personalWarnings: (analysisResult.warnings || [])
       .map(w => (typeof w === 'string' ? w : `${w.condition}: ${w.warning}`))
       .filter(Boolean),
-    ingredientsText: (ingredientsText || '').substring(0, 800)
+    ingredientsText: ingredientsText ? ingredientsText.substring(0, 800) : 'not available'
   };
 };
 
@@ -129,6 +146,140 @@ const extractJsonObject = (rawContent) => {
   }
 };
 
+const isReferenceLimitContext = (text, index) => {
+  const window = text.slice(Math.max(0, index - 45), Math.min(text.length, index + 45)).toLowerCase();
+  return /\b(daily\s*limit|reference\s*limit|daily\s*reference|recommended\s*limit|app\s*reference|threshold)\b/.test(window);
+};
+
+const validateNumericClaims = (text, nutrition) => {
+  if (!text) return null;
+
+  const checkMatches = (regex, verifiedVal, label, toleranceFn, unitTransform = (v) => v) => {
+    let m;
+    const r = new RegExp(regex.source, regex.flags);
+    while ((m = r.exec(text)) !== null) {
+      if (isReferenceLimitContext(text, m.index)) continue;
+      const rawNum = parseFloat(m[1]);
+      if (!Number.isFinite(rawNum)) continue;
+      const unit = m[2] ? m[2].toLowerCase() : null;
+      const claimed = unitTransform(rawNum, unit);
+      if (typeof verifiedVal !== 'number' || !Number.isFinite(verifiedVal)) {
+        return `invented ${label} value (${m[0].trim()}) when ${label} is unavailable`;
+      }
+      const tol = toleranceFn(verifiedVal);
+      if (Math.abs(claimed - verifiedVal) > tol) {
+        return `mismatched ${label} value (${claimed} vs verified ${verifiedVal})`;
+      }
+    }
+    return null;
+  };
+
+  // Calories (kcal)
+  const calErr = checkMatches(
+    /(\d+(?:\.\d+)?)\s*kcal\b/gi,
+    nutrition?.calories,
+    'calories',
+    (v) => Math.max(2, v * 0.05)
+  );
+  if (calErr) return calErr;
+
+  // Sugar (g)
+  const sugarErrA = checkMatches(
+    /(?:sugars?|added\s+sugars?)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    nutrition?.sugar,
+    'sugar',
+    () => 0.5
+  );
+  if (sugarErrA) return sugarErrA;
+  const sugarErrB = checkMatches(
+    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?(?:total\s+|added\s+)?sugars?\b/gi,
+    nutrition?.sugar,
+    'sugar',
+    () => 0.5
+  );
+  if (sugarErrB) return sugarErrB;
+
+  // Protein (g)
+  const protErrA = checkMatches(
+    /(?:proteins?)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    nutrition?.protein,
+    'protein',
+    () => 0.5
+  );
+  if (protErrA) return protErrA;
+  const protErrB = checkMatches(
+    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?proteins?\b/gi,
+    nutrition?.protein,
+    'protein',
+    () => 0.5
+  );
+  if (protErrB) return protErrB;
+
+  // Sodium (mg or g)
+  const sodiumTransform = (v, unit) => (unit === 'g' ? v * 1000 : v);
+  const sodErrA = checkMatches(
+    /(?:sodium)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*(mg|g)\b/gi,
+    nutrition?.sodium,
+    'sodium',
+    (v) => Math.max(5, v * 0.05),
+    sodiumTransform
+  );
+  if (sodErrA) return sodErrA;
+  const sodErrB = checkMatches(
+    /(\d+(?:\.\d+)?)\s*(mg|g)\s*(?:of\s+)?sodium\b/gi,
+    nutrition?.sodium,
+    'sodium',
+    (v) => Math.max(5, v * 0.05),
+    sodiumTransform
+  );
+  if (sodErrB) return sodErrB;
+
+  // Saturated fat (g)
+  const satErrA = checkMatches(
+    /(?:saturated\s+fat(?:ty\s+acids)?|saturates)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    nutrition?.saturatedFat,
+    'saturated fat',
+    () => 0.5
+  );
+  if (satErrA) return satErrA;
+  const satErrB = checkMatches(
+    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?saturated\s+fat(?:ty\s+acids)?\b/gi,
+    nutrition?.saturatedFat,
+    'saturated fat',
+    () => 0.5
+  );
+  if (satErrB) return satErrB;
+
+  // Total fat (g) — ignore saturated/trans fat phrases
+  const fatErrA = checkMatches(
+    /(?<!saturated\s+)(?<!trans\s+)\b(?:total\s+)?fat\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    nutrition?.fat,
+    'total fat',
+    () => 0.5
+  );
+  if (fatErrA) return fatErrA;
+
+  // Fiber (g)
+  const fibErrA = checkMatches(
+    /(?:dietary\s+)?fib(?:er|re)\s*(?:is|are|of|at|:|=)?\s*(\d+(?:\.\d+)?)\s*g\b/gi,
+    nutrition?.fiber,
+    'fiber',
+    () => 0.5
+  );
+  if (fibErrA) return fibErrA;
+
+  return null;
+};
+
+const sanitizeAlternativeReason = (reason) => {
+  const cleaned = typeof reason === 'string' ? reason.replace(/\*\*/g, '').trim() : '';
+  const hasUnsupportedComparativeClaim = /\b(less sugar|lower sugar|low sugar|no sugar|zero sugar|less sodium|lower sodium|low sodium|less fat|lower fat|fewer calories|lower calories|healthier than|\d+%\s*less)\b/i.test(cleaned);
+  if (!cleaned || hasUnsupportedComparativeClaim) {
+    return 'General category suggestion; check the package nutrition label to compare ingredients and nutrient levels.';
+  }
+  return cleaned;
+};
+
 const parseAndValidateAiResponse = (rawContent, ingredientsText, analysisResult, productInfo = {}) => {
   const parsed = extractJsonObject(rawContent);
   if (!parsed || typeof parsed !== 'object') {
@@ -143,22 +294,51 @@ const parseAndValidateAiResponse = (rawContent, ingredientsText, analysisResult,
 
   const ingredientsLower = (ingredientsText || '').toLowerCase();
   const harmfulList = (analysisResult.harmfulIngredients || []).map(x => String(x).toLowerCase());
+  const warningsText = (analysisResult.warnings || []).map(w => `${w.condition || ''} ${w.warning || ''}`.toLowerCase()).join(' ');
+
   const hasPalmOil =
     /\b(palm oil|palmolein)\b/i.test(ingredientsLower) ||
     harmfulList.some(h => h.includes('palm'));
+  const hasPreservatives =
+    harmfulList.includes('preservatives') ||
+    /\b(benzoate|sorbate|nitrate|sulfite|bht|bha|ins\s*320|e320|preservative)\b/i.test(ingredientsLower);
+  const hasArtificialColors =
+    harmfulList.includes('artificial colors') ||
+    /\b(150d|red\s*40|yellow\s*5|yellow\s*6|blue\s*1|red\s*3|artificial\s*colou?r|fd&c)\b/i.test(ingredientsLower);
+  const hasTransFat =
+    harmfulList.includes('trans fat') ||
+    /\b(trans\s*fat|hydrogenated|partially\s*hydrogenated)\b/i.test(ingredientsLower);
 
   const nutrition = productInfo.nutrition || null;
-  const isVerifiedLowSugar = nutrition && typeof nutrition.sugar === 'number' && nutrition.sugar <= 5;
-  const isVerifiedLowSodium = nutrition && typeof nutrition.sodium === 'number' && nutrition.sodium <= 100;
+  const hasNumericSugar = nutrition && typeof nutrition.sugar === 'number' && Number.isFinite(nutrition.sugar);
+  const hasNumericSodium = nutrition && typeof nutrition.sodium === 'number' && Number.isFinite(nutrition.sodium);
+  const sugarSupportsHigh =
+    (hasNumericSugar && nutrition.sugar > 12) ||
+    (!hasNumericSugar && (harmfulList.includes('high sugar') || warningsText.includes('sugar')));
+  const sodiumSupportsHigh =
+    (hasNumericSodium && nutrition.sodium > 400) ||
+    (!hasNumericSodium && (harmfulList.includes('high sodium') || warningsText.includes('sodium')));
 
   const contradictsFacts = (text) => {
     const t = text.toLowerCase();
+    const numericErr = validateNumericClaims(text, nutrition);
+    if (numericErr) return numericErr;
+
     if (!hasPalmOil && /\b(palm oil|palmolein)\b/.test(t)) return 'mentions unverified palm oil';
-    if (isVerifiedLowSugar && /\b(high sugar|high in sugar|lot of sugar|loaded with sugar|excessive sugar)\b/.test(t)) {
-      return 'claims high sugar despite low verified sugar';
+    if (!hasPreservatives && /\bpreservatives?\b/.test(t) && !/\b(no preservatives?|preservative[- ]free|without preservatives?)\b/.test(t)) {
+      return 'mentions unverified preservatives';
     }
-    if (isVerifiedLowSodium && /\b(high sodium|high in sodium|lot of sodium|excessive sodium)\b/.test(t)) {
-      return 'claims high sodium despite low verified sodium';
+    if (!hasArtificialColors && /\b(artificial colou?rs?|synthetic (?:food )?dyes?|artificial food colou?ring)\b/.test(t) && !/\b(no artificial colou?rs?|without artificial colou?rs?)\b/.test(t)) {
+      return 'mentions unverified artificial colours';
+    }
+    if (!hasTransFat && /\b(trans\s*fats?|partially\s*hydrogenated)\b/.test(t) && !/\b(no trans\s*fat|zero trans\s*fat|0\s*g trans\s*fat|free of trans\s*fat)\b/.test(t)) {
+      return 'mentions unverified trans fat';
+    }
+    if (!sugarSupportsHigh && /\b(high sugar|high in sugar|lot of sugar|loaded with sugar|excessive sugar)\b/.test(t)) {
+      return 'claims high sugar without supporting nutrient data or high-sugar flag';
+    }
+    if (!sodiumSupportsHigh && /\b(high sodium|high in sodium|lot of sodium|excessive sodium|very salty)\b/.test(t)) {
+      return 'claims high sodium without supporting nutrient data or high-sodium flag';
     }
     return null;
   };
@@ -187,7 +367,7 @@ const parseAndValidateAiResponse = (rawContent, ingredientsText, analysisResult,
     for (const item of parsed.alternatives) {
       if (!item || typeof item !== 'object') continue;
       const name = cleanText(item.name);
-      const description = cleanText(item.reason || item.description || 'General category suggestion; check nutrition label before choosing.');
+      const description = sanitizeAlternativeReason(item.reason || item.description);
       if (name && name.length >= 3) {
         alternatives.push({
           name,
@@ -228,16 +408,18 @@ const getGroqExplanation = async (ingredientsText, analysisResult, productInfo =
     const activeModels = options.models || getConfiguredModels();
 
     const systemPrompt = [
-      'You are an objective, approachable registered nutritionist explaining an already-computed food scan.',
-      'Write in natural, fluent, professional everyday English—warm and clear, never robotic or preachy.',
+      'You are an objective, clear food-label explanation assistant explaining an already-computed food scan.',
+      'Write in natural, neutral, user-friendly English—never repetitive, robotic, or preachy.',
+      'Do not claim medical credentials or present yourself as a medical or clinical authority.',
       'Avoid cliché openers like "Let me be honest", "Here is the truth", or "Good news!". Never mention "doctor".',
       'STRICT FACTUALITY RULES:',
-      '1. Use ONLY the provided JSON facts. Never invent nutrient quantities, ingredients, scores, or health claims.',
-      '2. Do NOT mention palm oil, trans fat, sugar, or sodium unless present in the provided facts.',
-      '3. If verified sugar is <= 5 g, do NOT describe the product as high in sugar.',
-      '4. Never recalculate or state a different score than the provided deterministicScore.',
-      '5. For alternatives: suggest up to 2 real products from the EXACT SAME food category (or [] if already healthy / no reliable match). Phrase reasons as general label-checking suggestions without inventing unverified percentage reductions.',
-      '6. Return strictly a single JSON object with keys: "summary" (string), "harmfulDetails" (string[]), "goodDetails" (string[]), "alternatives" (array of {"name", "reason"}).'
+      '1. Use ONLY the provided JSON facts. Never invent any nutrient numbers, ingredients, scores, or claims.',
+      '2. If any nutrient in verifiedNumericalValues is "not available", NEVER output a number for that nutrient.',
+      '3. When stating any nutrient number, match the exact verified number and reference basis.',
+      '4. Never mention palm oil, preservatives, artificial colours, trans fat, high sugar, or high sodium unless supported by ingredientsText or ingredientPresenceFlags.',
+      '5. Never recalculate or state a different score than deterministicScore.',
+      '6. For alternatives: suggest up to 2 general options from the EXACT SAME food category (or [] if already high-scoring or category is unclear). Do NOT claim an alternative has lower sugar, sodium, fat, or calories without verified comparison data; tell the user to compare package labels.',
+      '7. Return strictly a single JSON object with keys: "summary" (string), "harmfulDetails" (string[]), "goodDetails" (string[]), "alternatives" (array of {"name", "reason"}).'
     ].join('\n');
 
     const userPrompt = `Explain these verified food scan facts as JSON:\n${JSON.stringify(facts, null, 2)}`;
@@ -255,7 +437,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult, productInfo =
             ],
             model,
             response_format: { type: 'json_object' },
-            temperature: 0.4,
+            temperature: 0.35,
             max_tokens: 1500
           });
         }, 2, 1000);
@@ -299,7 +481,7 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   const text = (ingredientsText || '').toLowerCase();
   const alternatives = [];
 
-  if (score >= 7.5) {
+  if (score >= 7.5 || !text.trim()) {
     return alternatives;
   }
 
@@ -307,13 +489,23 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   if (/\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|sprite|fanta|thums up)\b/.test(text)) {
     alternatives.push({
       name: 'Unsweetened Sparkling Water',
-      description: 'General beverage suggestion; check labels for zero added sugar and zero sweeteners',
+      description: 'General beverage suggestion; check the nutrition label to compare sugar and ingredients.',
       link: 'https://www.amazon.in/s?k=Unsweetened+Sparkling+Water'
     });
     alternatives.push({
       name: 'Plain Tender Coconut Water',
-      description: 'General beverage suggestion; check labels to confirm no added sugar',
-      link: 'https://www.amazon.in/s?k=Tender+Coconut+Water+No+Added+Sugar'
+      description: 'General beverage suggestion; check the label to confirm ingredients and sugar content.',
+      link: 'https://www.amazon.in/s?k=Tender+Coconut+Water'
+    });
+    return alternatives;
+  }
+
+  // MILK / DAIRY BEVERAGES
+  if (/\b(toned milk|skim milk|dairy milk|pasteurised.*milk|homogenised.*milk|amul taaza)\b/.test(text)) {
+    alternatives.push({
+      name: 'Double-Toned or Skim Milk',
+      description: 'General dairy-category suggestion; compare total fat and saturated fat per 100 ml on the pack.',
+      link: 'https://www.amazon.in/s?k=Double+Toned+Milk'
     });
     return alternatives;
   }
@@ -321,13 +513,13 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // BISCUIT / COOKIE
   if (/\b(biscuit|cookie|oreo|parle|marie|digestive|glucose|good day|nutrichoice)\b/.test(text)) {
     alternatives.push({
-      name: 'Whole Wheat Digestive Biscuits',
-      description: 'General biscuit-category suggestion; check labels for whole-grain flour, lower sugar, and no palm oil',
+      name: 'Whole-Wheat Digestive Biscuits',
+      description: 'General biscuit-category suggestion; check the label to compare whole-grain content, sugar, and oil type.',
       link: 'https://www.amazon.in/s?k=Whole+Wheat+Digestive+Biscuits'
     });
     alternatives.push({
       name: 'Oats & Multigrain Biscuits',
-      description: 'General biscuit-category suggestion; compare fiber and added sugar per 100g on the pack',
+      description: 'General biscuit-category suggestion; compare fiber, sugar, and saturated fat per 100 g on the pack.',
       link: 'https://www.amazon.in/s?k=Oats+Multigrain+Biscuits'
     });
     return alternatives;
@@ -337,13 +529,13 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   if (/\b(chip|crisp|lays|lay's|bhujia|namkeen|besan|moth dal|potato flakes)\b/.test(text)) {
     alternatives.push({
       name: 'Baked Whole-Grain Chips',
-      description: 'General snack-category suggestion; compare total fat, saturated fat, and sodium per 100g',
+      description: 'General snack-category suggestion; compare total fat, saturated fat, and sodium per 100 g on the label.',
       link: 'https://www.amazon.in/s?k=Baked+Multigrain+Chips'
     });
     alternatives.push({
-      name: 'Unsalted Roasted Chickpeas (Chana)',
-      description: 'General savoury snack suggestion; check labels for low added salt and minimal oil',
-      link: 'https://www.amazon.in/s?k=Roasted+Chana+Unsalted'
+      name: 'Plain Roasted Chickpeas (Chana)',
+      description: 'General savoury snack suggestion; check the nutrition panel for added salt and oil content.',
+      link: 'https://www.amazon.in/s?k=Roasted+Chana'
     });
     return alternatives;
   }
@@ -351,9 +543,9 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // CHOCOLATE
   if (/\b(chocolate|cocoa|cacao)\b/.test(text)) {
     alternatives.push({
-      name: '70%+ Dark Chocolate',
-      description: 'General chocolate suggestion; check the nutrition panel for lower added sugar per 100g',
-      link: 'https://www.amazon.in/s?k=70+Dark+Chocolate'
+      name: 'Higher-Cocoa Dark Chocolate',
+      description: 'General chocolate suggestion; check the nutrition panel to compare sugar and saturated fat per 100 g.',
+      link: 'https://www.amazon.in/s?k=Dark+Chocolate'
     });
     return alternatives;
   }
@@ -361,8 +553,8 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // BREAD
   if (/\b(bread|bun|pav|toast)\b/.test(text)) {
     alternatives.push({
-      name: '100% Whole Wheat Bread',
-      description: 'General bread suggestion; verify whole wheat flour is the first ingredient and check sodium',
+      name: '100% Whole-Wheat Bread',
+      description: 'General bread suggestion; check the ingredients list for whole-wheat flour and compare sodium per 100 g.',
       link: 'https://www.amazon.in/s?k=100+Whole+Wheat+Bread'
     });
     return alternatives;
@@ -372,12 +564,12 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   if (/\b(noodle|noodles|maggi|pasta)\b/.test(text)) {
     alternatives.push({
       name: 'Whole-Wheat Atta Noodles',
-      description: 'General noodle suggestion; compare sodium and saturated fat per 100g on the label',
+      description: 'General noodle suggestion; compare sodium, oil type, and saturated fat per 100 g on the label.',
       link: 'https://www.amazon.in/s?k=Whole+Wheat+Atta+Noodles'
     });
     alternatives.push({
       name: 'Millet or Oats Noodles',
-      description: 'General noodle suggestion; check labels for non-palm oils and moderate seasoning sodium',
+      description: 'General noodle suggestion; check labels to compare grain ingredients and seasoning sodium.',
       link: 'https://www.amazon.in/s?k=Millet+Noodles'
     });
     return alternatives;
@@ -387,13 +579,13 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   if (/\b(corn flakes|cornflakes|corn grits|cereal|oat|oats|muesli)\b/.test(text)) {
     alternatives.push({
       name: 'Plain Rolled Oats',
-      description: 'General breakfast-cereal suggestion; single whole-grain ingredient with no added sugar or salt',
+      description: 'General breakfast-cereal suggestion; check the label to confirm single-grain ingredients and nutrient values.',
       link: 'https://www.amazon.in/s?k=Plain+Rolled+Oats'
     });
     alternatives.push({
-      name: 'No-Added-Sugar Muesli',
-      description: 'General breakfast-cereal suggestion; check the label for whole grains and low added sugars',
-      link: 'https://www.amazon.in/s?k=No+Added+Sugar+Muesli'
+      name: 'Unsweetened Muesli',
+      description: 'General breakfast-cereal suggestion; compare added sugars and fiber per 100 g on the pack.',
+      link: 'https://www.amazon.in/s?k=Unsweetened+Muesli'
     });
     return alternatives;
   }
@@ -401,14 +593,13 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // JUICE
   if (/\b(juice)\b/.test(text)) {
     alternatives.push({
-      name: '100% Cold-Pressed Juice (No Added Sugar)',
-      description: 'General juice suggestion; check ingredients to confirm 100% fruit with no added sugar',
-      link: 'https://www.amazon.in/s?k=100+Percent+Fruit+Juice+No+Added+Sugar'
+      name: '100% Fruit Juice (Check Label for Added Sugar)',
+      description: 'General juice suggestion; check the ingredients list and sugars per 100 ml on the pack.',
+      link: 'https://www.amazon.in/s?k=100+Percent+Fruit+Juice'
     });
     return alternatives;
   }
 
-  // No fabricated snack alternative when product category cannot be reliably identified
   return alternatives;
 }
 
@@ -499,6 +690,8 @@ module.exports = {
   getGroqExplanation,
   getFallbackExplanation,
   parseAndValidateAiResponse,
+  validateNumericClaims,
+  sanitizeAlternativeReason,
   buildStructuredFacts,
   getConfiguredModels,
   getAlternativeFromProductType

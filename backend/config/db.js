@@ -38,8 +38,8 @@ const connectDB = async (retries = 5, delay = 5000) => {
             }
             
             const conn = await mongoose.connect(process.env.MONGODB_URI, connectionOptions);
-            console.log(`✅ MongoDB Connected: ${conn.connection.host}`);
-            console.log(`📊 Connection pool size: ${conn.connection.options.maxPoolSize}`);
+            console.log(`✅ MongoDB Connected: ${conn.connection?.host || conn.host || 'connected'}`);
+            console.log(`📊 Connection pool size: ${conn.connection?.options?.maxPoolSize ?? connectionOptions.maxPoolSize}`);
             return conn;
             
         } catch (error) {

@@ -6,7 +6,7 @@ class AnalysisService {
    * Formula: S = clamp(5.5 - sum(P) + sum(B), 1.0, 10.0)
    * Note: Rule-based heuristic for informational use only; not clinically validated.
    */
-  analyzeIngredients(extractedText, healthConditions = [], nutritionData = null) {
+  analyzeIngredients(extractedText, healthConditions = [], nutritionData = null, productMeta = {}) {
     const safeText = typeof extractedText === 'string' ? extractedText.trim() : '';
     const hasUsableNutrition = Boolean(
       nutritionData &&
@@ -16,7 +16,7 @@ class AnalysisService {
       )
     );
 
-    if (!safeText || (safeText.length < 20 && !hasUsableNutrition)) {
+    if ((!safeText || safeText.length < 20) && !hasUsableNutrition) {
       return {
         success: false,
         error: '❌ Could not detect ingredients. Please upload a CLEAR image of the INGREDIENTS LIST. Make sure the text is readable and well-lit.',
@@ -45,6 +45,7 @@ class AnalysisService {
     }
 
     const normalizedNutrition = this.resolveNumericNutrition(safeText, nutritionData);
+    const isBeverage = this.isBeverageProduct(nutritionData, safeText, productMeta);
 
     const baseScore = 5.5;
     let score = baseScore;
@@ -161,16 +162,24 @@ class AnalysisService {
 
     const sugarValue = normalizedNutrition.sugar;
     if (sugarValue !== null) {
-      if (sugarValue > 30) {
-        addPenalty(`very high sugar content (${sugarValue}g)`, `Sugar ${sugarValue}g > 30g per 100g/ml`, 'numeric', 2.5);
-      } else if (sugarValue > 20) {
-        addPenalty(`high sugar content (${sugarValue}g)`, `Sugar ${sugarValue}g > 20g per 100g/ml`, 'numeric', 1.8);
-      } else if (sugarValue > 12) {
-        addPenalty(`moderate sugar content (${sugarValue}g)`, `Sugar ${sugarValue}g > 12g per 100g/ml`, 'numeric', 1.0);
-      } else if (sugarValue <= 5 && !hasAddedSugarIngredient) {
-        addBonus('low sugar', `Sugar ${sugarValue}g <= 5g per 100g/ml`, 'numeric', 0.8);
+      // For beverages, apply exact 0.5x liquid sugar scaling (EU Reg (EC) No 1924/2006: 2.5g/100ml vs 5g/100g)
+      const factor = isBeverage ? 0.5 : 1.0;
+      const veryHighT = 30 * factor;
+      const highT = 20 * factor;
+      const modT = 12 * factor;
+      const lowT = 5 * factor;
+      const unitBasis = isBeverage ? '100ml' : '100g/ml';
+
+      if (sugarValue > veryHighT) {
+        addPenalty(`very high sugar content (${sugarValue}g)`, `Sugar ${sugarValue}g > ${veryHighT}g per ${unitBasis}`, 'numeric', 2.5);
+      } else if (sugarValue > highT) {
+        addPenalty(`high sugar content (${sugarValue}g)`, `Sugar ${sugarValue}g > ${highT}g per ${unitBasis}`, 'numeric', 1.8);
+      } else if (sugarValue > modT) {
+        addPenalty(`moderate sugar content (${sugarValue}g)`, `Sugar ${sugarValue}g > ${modT}g per ${unitBasis}`, 'numeric', 1.0);
+      } else if (sugarValue <= lowT && !hasAddedSugarIngredient) {
+        addBonus('low sugar', `Sugar ${sugarValue}g <= ${lowT}g per ${unitBasis}`, 'numeric', 0.8);
       }
-      // 5 < sugarValue <= 12 (or <= 5 with added sugar present): explicitly neutral (0 points)
+      // Values between lowT and modT (or <= lowT with added sugar present): explicitly neutral (0 points)
     }
 
     const sodiumMg = normalizedNutrition.sodium;
@@ -256,6 +265,8 @@ class AnalysisService {
         rawScore,
         finalScore: score,
         basis: normalizedNutrition.basis,
+        productType: isBeverage ? 'beverage' : 'solid',
+        sugarThresholdBasis: isBeverage ? 'liquid_0.5x_eu_1924_2006 (<=2.5/6/10/15g)' : 'solid_standard (<=5/12/20/30g)',
         formula: 'S = clamp(5.5 - sum(P) + sum(B), 1.0, 10.0)'
       }
     };
@@ -269,6 +280,15 @@ class AnalysisService {
    * Resolve numeric per-100g/ml nutrients from structured nutritionData (preferred)
    * or explicit percentage/mg patterns in text. Never mixes per-serving values into per-100g thresholds.
    */
+  isBeverageProduct(nutritionData = null, text = '', productMeta = {}) {
+    if (nutritionData && nutritionData.basis === 'per_100ml') return true;
+    const combinedMeta = `${productMeta.categories || ''} ${productMeta.name || ''} ${productMeta.servingSize || ''} ${nutritionData?.servingSize || ''}`.toLowerCase();
+    const hasLiquidServing = /\b\d+\s*(ml|l|litre|liter)\b/i.test(`${productMeta.servingSize || ''} ${nutritionData?.servingSize || ''}`);
+    const hasBeverageTerm = /\b(beverage|beverages|soda|sodas|cola|colas|carbonated|soft drink|juice|milk|toned milk|drink|drinks)\b/i.test(combinedMeta) ||
+      /\b(carbonated water|toned milk|pasteurised.*milk)\b/i.test(text || '');
+    return hasBeverageTerm && (hasLiquidServing || nutritionData?.basis === 'per_100ml' || /\b(carbonated water|toned milk)\b/i.test(text || ''));
+  }
+
   resolveNumericNutrition(text, nutritionData = null) {
     const empty = {
       calories: null,
