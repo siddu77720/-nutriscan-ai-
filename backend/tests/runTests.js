@@ -7,7 +7,7 @@ const barcodeService = require('../services/barcodeService');
 const analysisService = require('../services/analysisService');
 const ocrService = require('../services/ocrService');
 const groqService = require('../services/groqService');
-const { createRateLimiter, extractClientIp, RateLimitModel } = require('../middleware/rateLimit');
+const { createRateLimiter, extractClientIp, RateLimitModel, incrementMongoBucket } = require('../middleware/rateLimit');
 const { connectDB } = require('../config/db');
 const { protect } = require('../middleware/auth');
 const authController = require('../controllers/authController');
@@ -704,6 +704,47 @@ async function main() {
       ).valid,
       true
     );
+
+    // Compound claim ("high sugar and sodium") rejected when sugar=22 is high but sodium=null
+    const compoundMissingSodium = JSON.stringify({
+      summary: 'This snack has high sugar and sodium per 100 g.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        compoundMissingSodium,
+        'Sugar, salt, wheat flour',
+        { score: 4.0, harmfulIngredients: ['high sugar'], goodIngredients: [] },
+        { name: 'Sweet Snack', nutrition: { basis: 'per_100g', sugar: 22, sodium: null } }
+      ).valid,
+      false
+    );
+
+    // Inverted sodium phrasing ("sodium content is high") rejected when verified sodium is low (120 mg)
+    const falseSodiumLevel = JSON.stringify({
+      summary: 'Although mildly sweet, sodium content is high in this product per 100 g.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        falseSodiumLevel,
+        'Wheat flour, salt',
+        { score: 6.0, harmfulIngredients: [], goodIngredients: [] },
+        { name: 'Crackers', nutrition: { basis: 'per_100g', sodium: 120 } }
+      ).valid,
+      false
+    );
+
+    // Reversed total-fat & fiber unit phrasing rejected when missing
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        JSON.stringify({ summary: 'This bar supplies 14 g of total fat per 100 g.', harmfulDetails: [], goodDetails: [], alternatives: [] }),
+        'Oats, almonds',
+        { score: 6.5, harmfulIngredients: [], goodIngredients: [] },
+        { name: 'Oat Bar', nutrition: { basis: 'per_100g', fat: null, fiber: null } }
+      ).valid,
+      false
+    );
   });
 
   await test('Controlled corrective retry succeeds on primary model when initial JSON has factual error', async () => {
@@ -800,6 +841,57 @@ async function main() {
     );
     assert.strictEqual(falseMathAlt.comparisonVerified, false);
     assert.ok(!/50% less fat/i.test(falseMathAlt.description));
+
+    // Different serving bases (per_serving alt vs per_100g scanned) -> cannot compare directly
+    const diffBasisAlt = groqService.validateAlternativeEntry(
+      {
+        name: 'Baked Whole-Grain Chips',
+        reason: 'Lower sugar and fewer calories per pack',
+        verifiedNutrition: { basis: 'per_serving', sugar: 2, calories: 110 }
+      },
+      scanned, 'potato chips'
+    );
+    assert.strictEqual(diffBasisAlt.comparisonVerified, false);
+    assert.ok(!/lower sugar|fewer calories/i.test(diffBasisAlt.description));
+
+    // Unsupported calorie comparison -> stripped
+    const unsupCalAlt = groqService.validateAlternativeEntry(
+      { name: 'Whole-Wheat Biscuits', reason: 'Fewer calories than regular biscuits' },
+      scanned, 'biscuit'
+    );
+    assert.strictEqual(unsupCalAlt.comparisonVerified, false);
+    assert.ok(!/fewer calories/i.test(unsupCalAlt.description));
+
+    // Additional cross-category rejections (milk vs cola, noodles vs biscuits, cereal vs chips)
+    assert.strictEqual(
+      groqService.validateAlternativeEntry({ name: 'Diet Cola', reason: 'Zero sugar beverage' }, null, 'Amul Taaza toned milk'),
+      null
+    );
+    assert.strictEqual(
+      groqService.validateAlternativeEntry({ name: 'Digestive Biscuits', reason: 'General biscuit suggestion' }, null, 'Maggi 2-Minute Noodles'),
+      null
+    );
+    assert.strictEqual(
+      groqService.validateAlternativeEntry({ name: 'Baked Potato Chips', reason: 'General snack suggestion' }, null, 'Corn Flakes breakfast cereal'),
+      null
+    );
+
+    // No suitable alternative available (high score or uncategorized product returns empty array)
+    const noAltHighScore = groqService.getAlternativeFromProductType('Rolled oats', [], 8.5);
+    assert.deepStrictEqual(noAltHighScore, []);
+    const allCrossCatAi = groqService.parseAndValidateAiResponse(
+      JSON.stringify({
+        summary: 'Maggi 2-Minute Noodles scores 2.2/10 based on refined wheat flour and 468.8 mg sodium per 100 g.',
+        harmfulDetails: [],
+        goodDetails: [],
+        alternatives: [{ name: 'Orange Juice', reason: 'Refreshing drink' }]
+      }),
+      'Wheat flour, palm oil, salt',
+      { score: 2.2, harmfulIngredients: ['palm oil', 'refined flour'], goodIngredients: [] },
+      { name: 'Maggi 2-Minute Noodles', categories: 'Instant noodles', nutrition: { basis: 'per_100g', sodium: 468.8 } }
+    );
+    assert.strictEqual(allCrossCatAi.valid, true);
+    assert.deepStrictEqual(allCrossCatAi.data.alternatives, []);
   });
 
   // =========================================================================
@@ -867,23 +959,94 @@ async function main() {
     assert.strictEqual(extractClientIp(vercelReqB, { trustProxy: true }), '198.51.100.7');
   });
 
-  await test('Degraded fallback activates explicitly with header when MongoDB store is unavailable', async () => {
-    const limiter = createRateLimiter({
-      policy: 'degraded-test',
+  await test('Degraded fallback (scan) and fail-closed 503 (auth-sensitive) handle MongoDB unavailability explicitly', async () => {
+    const scanFallbackLimiter = createRateLimiter({
+      policy: 'degraded-scan-test',
       windowMs: 60000,
       max: 2,
+      onStoreError: 'degraded-fallback',
       storeReadyFn: () => false
     });
     const req = { socket: { remoteAddress: '127.0.0.88' }, headers: {} };
-    const headers = {};
+    const scanHeaders = {};
     let nextCount = 0;
-    const res = {
-      setHeader: (k, v) => { headers[k] = v; },
+    await scanFallbackLimiter(req, {
+      setHeader: (k, v) => { scanHeaders[k] = v; },
       status: () => ({ json: () => {} })
-    };
-    await limiter(req, res, () => { nextCount++; });
+    }, () => { nextCount++; });
     assert.strictEqual(nextCount, 1);
-    assert.strictEqual(headers['X-RateLimit-Mode'], 'degraded-fallback');
+    assert.strictEqual(scanHeaders['X-RateLimit-Mode'], 'degraded-fallback');
+
+    const authFailClosedLimiter = createRateLimiter({
+      policy: 'failclosed-auth-test',
+      windowMs: 60000,
+      max: 5,
+      onStoreError: 'fail-closed',
+      storeReadyFn: () => false
+    });
+    const authHeaders = {};
+    let authStatus = null;
+    let authBody = null;
+    let authNextCalled = false;
+    await authFailClosedLimiter(req, {
+      setHeader: (k, v) => { authHeaders[k] = v; },
+      status: (c) => { authStatus = c; return { json: (b) => { authBody = b; } }; }
+    }, () => { authNextCalled = true; });
+    assert.strictEqual(authNextCalled, false);
+    assert.strictEqual(authStatus, 503);
+    assert.strictEqual(authBody.code, 'RATE_LIMIT_STORE_UNAVAILABLE');
+    assert.strictEqual(authHeaders['X-RateLimit-Mode'], 'store-unavailable-fail-closed');
+  });
+
+  await test('Rate limiter covers repeated auth, barcode-scan, and image-scan requests + handles E11000 collision retry', async () => {
+    const sharedCounters = new Map();
+    const sharedInc = async (key) => {
+      const n = (sharedCounters.get(key) || 0) + 1;
+      sharedCounters.set(key, n);
+      return n;
+    };
+    const authLim = createRateLimiter({ policy: 'auth-sensitive', max: 2, windowMs: 60000, storeReadyFn: () => true, mongoIncrementFn: sharedInc });
+    const scanLim = createRateLimiter({ policy: 'scan', max: 3, windowMs: 60000, storeReadyFn: () => true, mongoIncrementFn: sharedInc });
+
+    const hitRoute = (lim, path) => new Promise((resolve) => {
+      const hdrs = {};
+      lim({ path, socket: { remoteAddress: '127.0.0.77' }, headers: {} }, {
+        setHeader: (k, v) => { hdrs[k] = v; },
+        status: (c) => ({ json: () => resolve({ status: c, hdrs }) })
+      }, () => resolve({ status: 200, hdrs }));
+    });
+
+    assert.strictEqual((await hitRoute(authLim, '/login')).status, 200);
+    assert.strictEqual((await hitRoute(authLim, '/login')).status, 200);
+    assert.strictEqual((await hitRoute(authLim, '/login')).status, 429);
+
+    // Barcode + Image-analyze share the 'scan' policy bucket per IP
+    assert.strictEqual((await hitRoute(scanLim, '/barcode')).status, 200);
+    assert.strictEqual((await hitRoute(scanLim, '/analyze')).status, 200);
+    assert.strictEqual((await hitRoute(scanLim, '/barcode')).status, 200);
+    assert.strictEqual((await hitRoute(scanLim, '/analyze')).status, 429);
+
+    // Verify incrementMongoBucket recovers cleanly from E11000 unique-key upsert race
+    const origFindOneAndUpdate = RateLimitModel.findOneAndUpdate;
+    let calls = 0;
+    try {
+      RateLimitModel.findOneAndUpdate = () => ({
+        lean: async () => {
+          calls++;
+          if (calls === 1) {
+            const err = new Error('E11000 duplicate key error');
+            err.code = 11000;
+            throw err;
+          }
+          return { count: 1 };
+        }
+      });
+      const count = await incrementMongoBucket('e11000:test:1', 'test', '127.0.0.1', Date.now(), 60000);
+      assert.strictEqual(count, 1);
+      assert.strictEqual(calls, 2);
+    } finally {
+      RateLimitModel.findOneAndUpdate = origFindOneAndUpdate;
+    }
   });
 
   await test('Auth protect middleware rejects missing/invalid Bearer token with 401', async () => {

@@ -94,18 +94,22 @@ const authSensitiveLimiter = createRateLimiter({
     policy: 'auth-sensitive',
     windowMs: 15 * 60 * 1000,
     max: 40,
-    message: 'Too many authentication attempts. Please wait a few minutes.'
+    onStoreError: 'fail-closed',
+    message: 'Too many authentication attempts. Please wait a few minutes.',
+    unavailableMessage: 'Authentication security service is temporarily unavailable. Please try again shortly.'
 });
 const authSessionLimiter = createRateLimiter({
     policy: 'auth-session',
     windowMs: 15 * 60 * 1000,
     max: 120,
+    onStoreError: 'degraded-fallback',
     message: 'Too many account requests. Please wait a few minutes.'
 });
 const scanLimiter = createRateLimiter({
     policy: 'scan',
     windowMs: 15 * 60 * 1000,
     max: 60,
+    onStoreError: 'degraded-fallback',
     message: 'Too many scan requests. Please wait a few minutes.'
 });
 

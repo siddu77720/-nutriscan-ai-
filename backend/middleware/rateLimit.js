@@ -121,6 +121,8 @@ function createRateLimiter({
   windowMs = 15 * 60 * 1000,
   max = 60,
   message = 'Too many requests. Please try again later.',
+  onStoreError = 'degraded-fallback', // 'fail-closed' for sensitive auth, 'degraded-fallback' for guest scan/session routes
+  unavailableMessage = 'Rate-limit store temporarily unavailable. Please try again shortly.',
   trustProxy,
   nowFn = () => Date.now(),
   storeReadyFn = () => mongoose.connection.readyState === 1,
@@ -139,24 +141,39 @@ function createRateLimiter({
     let count;
     let mode = 'distributed-mongodb';
 
+    const handleStoreUnavailable = (reasonLabel) => {
+      if (onStoreError === 'fail-closed') {
+        if (now - lastDegradedLogAt > 60000) {
+          lastDegradedLogAt = now;
+          console.error(`❌ Distributed rate-limit store ${reasonLabel} (${policy}); failing closed for protected endpoint.`);
+        }
+        res.setHeader('X-RateLimit-Mode', 'store-unavailable-fail-closed');
+        res.setHeader('Retry-After', '30');
+        res.status(503).json({
+          success: false,
+          code: 'RATE_LIMIT_STORE_UNAVAILABLE',
+          error: unavailableMessage
+        });
+        return true;
+      }
+
+      mode = 'degraded-fallback';
+      if (now - lastDegradedLogAt > 60000) {
+        lastDegradedLogAt = now;
+        console.warn(`⚠️ Distributed rate-limit store ${reasonLabel} (${policy}); using degraded per-instance fallback.`);
+      }
+      count = incrementDegradedBucket(key, windowStartMs, windowMs);
+      return false;
+    };
+
     if (storeReadyFn()) {
       try {
         count = await mongoIncrementFn(key, policy, clientIp, windowStartMs, windowMs);
       } catch (err) {
-        mode = 'degraded-fallback';
-        if (now - lastDegradedLogAt > 60000) {
-          lastDegradedLogAt = now;
-          console.warn(`⚠️ Distributed rate-limit store error (${policy}); using degraded per-instance fallback.`);
-        }
-        count = incrementDegradedBucket(key, windowStartMs, windowMs);
+        if (handleStoreUnavailable('error')) return;
       }
     } else {
-      mode = 'degraded-fallback';
-      if (now - lastDegradedLogAt > 60000) {
-        lastDegradedLogAt = now;
-        console.warn(`⚠️ Distributed rate-limit store unavailable (${policy}); using degraded per-instance fallback.`);
-      }
-      count = incrementDegradedBucket(key, windowStartMs, windowMs);
+      if (handleStoreUnavailable('unavailable')) return;
     }
 
     res.setHeader('X-RateLimit-Mode', mode);

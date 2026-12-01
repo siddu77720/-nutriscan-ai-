@@ -281,6 +281,13 @@ const validateNumericClaims = (text, nutrition) => {
     () => 0.5
   );
   if (fatErrA) return fatErrA;
+  const fatErrB = checkMatches(
+    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?(?:total\s+)?fat\b(?![^.]*saturated)/gi,
+    nutrition?.fat,
+    'total fat',
+    () => 0.5
+  );
+  if (fatErrB) return fatErrB;
 
   // Fiber (g)
   const fibErrA = checkMatches(
@@ -290,6 +297,13 @@ const validateNumericClaims = (text, nutrition) => {
     () => 0.5
   );
   if (fibErrA) return fibErrA;
+  const fibErrB = checkMatches(
+    /(\d+(?:\.\d+)?)\s*g\s*(?:of\s+)?(?:dietary\s+)?fib(?:er|re)\b/gi,
+    nutrition?.fiber,
+    'fiber',
+    () => 0.5
+  );
+  if (fibErrB) return fibErrB;
 
   return null;
 };
@@ -306,21 +320,29 @@ const COMPARATIVE_CLAIM_PATTERNS = [
 
 const GENERAL_UNVERIFIED_PATTERN = /\b(healthier\s+than|better\s+for\s+you\s+than|much\s+healthier|no\s+palm\s+oil|\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher))\b/i;
 
+const detectAlternativeCategory = (text) => {
+  const t = (text || '').toLowerCase();
+  if (/\b(toned milk|skim milk|double-toned|dairy milk|cow milk|almond milk|oat milk|soy milk)\b/.test(t)) return 'milk';
+  if (/\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|sparkling water|coconut water|juice|beverage)\b/.test(t)) return 'beverage';
+  if (/\b(noodle|noodles|maggi|pasta|vermicelli)\b/.test(t)) return 'noodles';
+  if (/\b(biscuit|biscuits|cookie|cookies|oreo|parle|marie|digestive|cracker)\b/.test(t)) return 'biscuits';
+  if (/\b(corn flakes|cornflakes|muesli|rolled oats|breakfast cereal|granola|cereal)\b/.test(t)) return 'cereal';
+  if (/\b(chip|chips|crisp|crisps|lays|lay's|bhujia|namkeen|makhana|roasted chickpeas|popcorn)\b/.test(t)) return 'snacks';
+  if (/\b(bread|bun|pav|toast)\b/.test(t)) return 'bread';
+  if (/\b(chocolate|dark chocolate)\b/.test(t)) return 'chocolate';
+  return null;
+};
+
 const validateAlternativeEntry = (item, scannedNutrition = null, productContextText = '') => {
   if (!item || typeof item !== 'object') return null;
   const cleanText = (s) => (typeof s === 'string' ? s.replace(/\*\*/g, '').trim() : '');
   const name = cleanText(item.name);
   if (!name || name.length < 3) return null;
 
-  // Reject clear cross-category hallucinations (e.g. snack recommended for soda/milk, drink recommended for chips/noodles)
-  const ctx = (productContextText || '').toLowerCase();
-  const altLower = name.toLowerCase();
-  const isScannedBeverage = /\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|juice|toned milk|milk|beverage)\b/.test(ctx);
-  const isAltSolidSnack = /\b(makhana|chips|biscuit|cookie|namkeen|bhujia|cracker|noodles|pasta|bread)\b/.test(altLower);
-  const isScannedSolidFood = /\b(noodle|noodles|maggi|pasta|biscuit|cookie|chip|crisp|bhujia|namkeen|corn flakes|cornflakes|cereal|bread)\b/.test(ctx);
-  const isAltBeverage = /\b(sparkling water|coconut water|soda|cola|juice|milkshake|soft drink)\b/.test(altLower);
-
-  if ((isScannedBeverage && isAltSolidSnack) || (isScannedSolidFood && isAltBeverage)) {
+  // Reject cross-category recommendations across distinct categories (noodles, biscuits, beverages, snacks, milk, cereal)
+  const scannedCategory = detectAlternativeCategory(productContextText);
+  const altCategory = detectAlternativeCategory(name);
+  if (scannedCategory && altCategory && scannedCategory !== altCategory) {
     return null;
   }
 
@@ -504,13 +526,13 @@ const parseAndValidateAiResponse = (rawContent, ingredientsText, analysisResult,
     if (!hasAddedSugarIngredient && /\b(added\s+sugars?|contains\s+sugar\s+as\s+an\s+ingredient|sugar\s+is\s+(?:an\s+)?ingredient)\b/.test(t)) {
       return 'mentions unverified added sugar ingredient';
     }
-    if (!sugarSupportsHigh && /\b(high sugar|high in sugar|high sugar content|lot of sugar|loaded with sugar|excessive sugar)\b/.test(t)) {
+    if (!sugarSupportsHigh && /\b(high sugar|high in sugar|high sugar content|sugar content is high|sugar levels? (?:is|are) high|lot of sugar|loaded with sugar|excessive sugar|high\s+(?:sodium|salt|calories|fat|saturated\s+fat)\s+and\s+(?:added\s+)?sugar)\b/.test(t)) {
       return 'claims high sugar without verified high numeric sugar quantity';
     }
-    if (!sodiumSupportsHigh && /\b(high sodium|high in sodium|high sodium content|lot of sodium|excessive sodium|very salty)\b/.test(t)) {
+    if (!sodiumSupportsHigh && /\b(high sodium|high in sodium|high sodium content|sodium content is high|sodium levels? (?:is|are) high|lot of sodium|excessive sodium|very salty|high salt|salt content is high|high\s+(?:sugar|calories|fat|saturated\s+fat)\s+and\s+(?:sodium|salt))\b/.test(t)) {
       return 'claims high sodium without verified high numeric sodium quantity';
     }
-    if (!satFatSupportsHighOrMod && /\b((?:high|moderate|elevated)\s+(?:in\s+)?saturated\s+fat|saturated\s+fat\s+(?:is|content\s+is)\s+(?:high|moderate|elevated))\b/.test(t)) {
+    if (!satFatSupportsHighOrMod && /\b((?:high|moderate|elevated|excessive)\s+(?:in\s+)?saturated\s+fat|saturated\s+fat\s+(?:is|content\s+is|levels?\s+(?:is|are))\s+(?:high|moderate|elevated|excessive))\b/.test(t)) {
       return 'claims high/moderate saturated fat without verified saturated fat quantity';
     }
     return null;
