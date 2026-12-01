@@ -5,9 +5,16 @@ const dotenv = require('dotenv');
 const path = require('path');
 const { connectDB, isConnected } = require('./config/db');
 
-dotenv.config();
+dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
+
+// Basic HTTP security headers
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    next();
+});
 
 // ============================================
 // ✅ CONNECT TO MONGODB ON STARTUP (WITH RETRY)
@@ -92,5 +99,12 @@ app.use((err, req, res, next) => {
         error: err.message || 'Internal server error'
     });
 });
+
+if (require.main === module) {
+    const PORT = process.env.PORT || 5000;
+    app.listen(PORT, () => {
+        console.log(`🚀 Server running locally at http://localhost:${PORT}`);
+    });
+}
 
 module.exports = app;

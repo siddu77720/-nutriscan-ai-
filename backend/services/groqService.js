@@ -1,4 +1,4 @@
-// backend/services/groqService.js - UPDATED WITH ACTIVE GROQ MODELS
+// backend/services/groqService.js - STRUCTURED JSON GROQ INTEGRATION WITH FACT VALIDATION
 
 const path = require('path');
 const Groq = require('groq-sdk');
@@ -8,6 +8,7 @@ let groq = null;
 
 const DEFAULT_PRIMARY_MODEL = 'openai/gpt-oss-120b';
 const DEFAULT_FALLBACK_MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+const REQUEST_TIMEOUT_MS = 15000;
 
 const getConfiguredModels = () => {
   const primary = (process.env.GROQ_PRIMARY_MODEL || DEFAULT_PRIMARY_MODEL).trim();
@@ -23,7 +24,8 @@ const initGroq = () => {
   if (!groq && process.env.GROQ_API_KEY && process.env.GROQ_API_KEY !== 'your_groq_api_key_here') {
     try {
       groq = new Groq({
-        apiKey: process.env.GROQ_API_KEY
+        apiKey: process.env.GROQ_API_KEY,
+        timeout: REQUEST_TIMEOUT_MS
       });
       const models = getConfiguredModels();
       console.log('✅ Groq API initialized successfully');
@@ -38,19 +40,19 @@ const initGroq = () => {
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const callWithRetry = async (fn, retries = 3, initialDelay = 1000) => {
+const callWithRetry = async (fn, retries = 2, initialDelay = 1000) => {
   let lastError;
-  
+
   for (let i = 0; i < retries; i++) {
     try {
       return await fn();
     } catch (error) {
       lastError = error;
       const isRateLimit = error.status === 429 || error.message?.includes('rate_limit');
-      
+
       if (isRateLimit && i < retries - 1) {
         const waitTime = initialDelay * Math.pow(2, i);
-        console.log(`⚠️ Rate limit. Retry in ${waitTime/1000}s...`);
+        console.log(`⚠️ Rate limit. Retry in ${waitTime / 1000}s...`);
         await delay(waitTime);
         continue;
       }
@@ -67,334 +69,385 @@ const formatProductLabel = (productInfo = {}) => {
   return [...new Set(parts)].join(' - ');
 };
 
-const getGroqExplanation = async (ingredientsText, analysisResult, productInfo = {}) => {
+const buildStructuredFacts = (ingredientsText, analysisResult, productInfo = {}) => {
+  const nutrition = productInfo.nutrition || null;
+  const formatNutrient = (val, unit) =>
+    typeof val === 'number' && Number.isFinite(val) ? `${val} ${unit}` : 'not available';
+
+  const verifiedNutrition = nutrition
+    ? {
+        basis: nutrition.basisLabel || nutrition.basis || 'unknown',
+        calories: formatNutrient(nutrition.calories, 'kcal'),
+        sugar: formatNutrient(nutrition.sugar, 'g'),
+        sodium: nutrition.sodium !== null && nutrition.sodium !== undefined
+          ? `${nutrition.sodium} mg${nutrition.sodiumDerived ? ' (derived from salt)' : ''}`
+          : 'not available',
+        totalFat: formatNutrient(nutrition.fat, 'g'),
+        saturatedFat: formatNutrient(nutrition.saturatedFat, 'g'),
+        protein: formatNutrient(nutrition.protein, 'g'),
+        fiber: formatNutrient(nutrition.fiber, 'g')
+      }
+    : null;
+
+  return {
+    product: formatProductLabel(productInfo) || 'Scanned food product',
+    categories: productInfo.categories || null,
+    dataSource: productInfo.dataSource || 'ingredients_text',
+    deterministicScore: `${analysisResult.score}/10`,
+    rating: analysisResult.rating || null,
+    verifiedNutrition,
+    flaggedIngredients: analysisResult.harmfulIngredients || [],
+    beneficialIngredients: analysisResult.goodIngredients || [],
+    personalWarnings: (analysisResult.warnings || [])
+      .map(w => (typeof w === 'string' ? w : `${w.condition}: ${w.warning}`))
+      .filter(Boolean),
+    ingredientsText: (ingredientsText || '').substring(0, 800)
+  };
+};
+
+const extractJsonObject = (rawContent) => {
+  if (!rawContent || typeof rawContent !== 'string') return null;
+  const stripped = rawContent
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(stripped);
+  } catch (e) {
+    const start = stripped.indexOf('{');
+    const end = stripped.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(stripped.slice(start, end + 1));
+      } catch (err) {
+        return null;
+      }
+    }
+    return null;
+  }
+};
+
+const parseAndValidateAiResponse = (rawContent, ingredientsText, analysisResult, productInfo = {}) => {
+  const parsed = extractJsonObject(rawContent);
+  if (!parsed || typeof parsed !== 'object') {
+    return { valid: false, reason: 'Response was not valid JSON' };
+  }
+
+  const cleanText = (s) => (typeof s === 'string' ? s.replace(/\*\*/g, '').trim() : '');
+  const summary = cleanText(parsed.summary);
+  if (!summary || summary.length < 20) {
+    return { valid: false, reason: 'Missing or too short summary' };
+  }
+
+  const ingredientsLower = (ingredientsText || '').toLowerCase();
+  const harmfulList = (analysisResult.harmfulIngredients || []).map(x => String(x).toLowerCase());
+  const hasPalmOil =
+    /\b(palm oil|palmolein)\b/i.test(ingredientsLower) ||
+    harmfulList.some(h => h.includes('palm'));
+
+  const nutrition = productInfo.nutrition || null;
+  const isVerifiedLowSugar = nutrition && typeof nutrition.sugar === 'number' && nutrition.sugar <= 5;
+  const isVerifiedLowSodium = nutrition && typeof nutrition.sodium === 'number' && nutrition.sodium <= 100;
+
+  const contradictsFacts = (text) => {
+    const t = text.toLowerCase();
+    if (!hasPalmOil && /\b(palm oil|palmolein)\b/.test(t)) return 'mentions unverified palm oil';
+    if (isVerifiedLowSugar && /\b(high sugar|high in sugar|lot of sugar|loaded with sugar|excessive sugar)\b/.test(t)) {
+      return 'claims high sugar despite low verified sugar';
+    }
+    if (isVerifiedLowSodium && /\b(high sodium|high in sodium|lot of sodium|excessive sodium)\b/.test(t)) {
+      return 'claims high sodium despite low verified sodium';
+    }
+    return null;
+  };
+
+  const summaryContradiction = contradictsFacts(summary);
+  if (summaryContradiction) {
+    return { valid: false, reason: `Fact contradiction in summary: ${summaryContradiction}` };
+  }
+
+  const harmfulDetails = Array.isArray(parsed.harmfulDetails)
+    ? parsed.harmfulDetails
+        .map(cleanText)
+        .filter(d => d.length > 10 && !contradictsFacts(d))
+        .slice(0, 3)
+    : [];
+
+  const goodDetails = Array.isArray(parsed.goodDetails)
+    ? parsed.goodDetails
+        .map(cleanText)
+        .filter(d => d.length > 10 && !contradictsFacts(d))
+        .slice(0, 3)
+    : [];
+
+  const alternatives = [];
+  if (Array.isArray(parsed.alternatives)) {
+    for (const item of parsed.alternatives) {
+      if (!item || typeof item !== 'object') continue;
+      const name = cleanText(item.name);
+      const description = cleanText(item.reason || item.description || 'General category suggestion; check nutrition label before choosing.');
+      if (name && name.length >= 3) {
+        alternatives.push({
+          name,
+          description,
+          link: `https://www.amazon.in/s?k=${encodeURIComponent(name)}`
+        });
+      }
+      if (alternatives.length >= 2) break;
+    }
+  }
+
+  return {
+    valid: true,
+    data: {
+      summary,
+      harmfulDetails: harmfulDetails.length > 0 ? harmfulDetails : getHarmfulDetails(analysisResult.harmfulIngredients || [], nutrition),
+      goodDetails: goodDetails.length > 0 ? goodDetails : getGoodDetails(analysisResult.goodIngredients || [], nutrition),
+      alternatives
+    }
+  };
+};
+
+const getGroqExplanation = async (ingredientsText, analysisResult, productInfo = {}, options = {}) => {
   try {
     console.log('\n📡 ===== GROQ API CALL STARTED =====');
-    
-    const groqClient = initGroq();
-    
+
+    const groqClient = options.groqClient || initGroq();
+
     if (!groqClient) {
       console.log('⚠️ Groq client not initialized, using fallback');
-      return getFallbackExplanation(ingredientsText, analysisResult, productInfo);
+      return {
+        ...getFallbackExplanation(ingredientsText, analysisResult, productInfo),
+        modelUsed: 'deterministic_fallback'
+      };
     }
-    
-    let response = null;
-    let harmfulDetails = [];
-    let goodDetails = [];
-    let summary = '';
-    let alternatives = [];
-    
-    const score = analysisResult.score;
-    const harmfulIngredients = analysisResult.harmfulIngredients || [];
-    const goodIngredients = analysisResult.goodIngredients || [];
-    const warnings = (analysisResult.warnings || []).map(w => typeof w === 'string' ? w : w.message).filter(Boolean);
-    const productLabel = formatProductLabel(productInfo);
-    const isUnhealthy = score < 4;
-    
-    const activeModels = getConfiguredModels();
 
-    // Try each model in order (primary first, then fallbacks)
+    const facts = buildStructuredFacts(ingredientsText, analysisResult, productInfo);
+    const activeModels = options.models || getConfiguredModels();
+
+    const systemPrompt = [
+      'You are an objective, approachable registered nutritionist explaining an already-computed food scan.',
+      'Write in natural, fluent, professional everyday English—warm and clear, never robotic or preachy.',
+      'Avoid cliché openers like "Let me be honest", "Here is the truth", or "Good news!". Never mention "doctor".',
+      'STRICT FACTUALITY RULES:',
+      '1. Use ONLY the provided JSON facts. Never invent nutrient quantities, ingredients, scores, or health claims.',
+      '2. Do NOT mention palm oil, trans fat, sugar, or sodium unless present in the provided facts.',
+      '3. If verified sugar is <= 5 g, do NOT describe the product as high in sugar.',
+      '4. Never recalculate or state a different score than the provided deterministicScore.',
+      '5. For alternatives: suggest up to 2 real products from the EXACT SAME food category (or [] if already healthy / no reliable match). Phrase reasons as general label-checking suggestions without inventing unverified percentage reductions.',
+      '6. Return strictly a single JSON object with keys: "summary" (string), "harmfulDetails" (string[]), "goodDetails" (string[]), "alternatives" (array of {"name", "reason"}).'
+    ].join('\n');
+
+    const userPrompt = `Explain these verified food scan facts as JSON:\n${JSON.stringify(facts, null, 2)}`;
+
     for (let i = 0; i < activeModels.length; i++) {
       const model = activeModels[i];
       console.log(`📡 Trying model: ${model}...`);
-      
+
       try {
-        let prompt = `Analyze the following food product and write a clear, natural, human-sounding nutrition insight.
-${productLabel ? `\nProduct: ${productLabel}` : ''}
-Product ingredients: ${ingredientsText.substring(0, 800)}
-Overall score: ${score}/10
-Ingredients to watch: ${harmfulIngredients.join(', ') || 'None'}
-Beneficial ingredients: ${goodIngredients.join(', ') || 'None'}${warnings.length ? `\nPersonal health notes: ${warnings.join('; ')}` : ''}
-
-Follow these writing rules strictly:
-- Sound like an experienced, approachable nutritionist speaking in natural, everyday professional English.
-- Never use robotic or cliché openers like "Let me be honest", "Here is the truth", "Good news!", or "As an AI".
-- Keep it concise, grounded, and practical—no exaggeration or lecturing.
-
-Use this EXACT format (plain text, no markdown bold):
-
-SUMMARY: (2-3 natural sentences giving a practical verdict on this product—what stands out nutritionally and whether it fits best as an everyday choice or an occasional treat)
-
-HEALTH_DETAILS: (2-3 clear sentences explaining how the key ingredients affect the body—such as blood sugar, sodium/blood pressure, fat quality, or fiber/protein—tailored to any personal health notes above if provided)
-
-ALTERNATIVES: (Suggest 2 specific real product names from the SAME food category available in the Indian market that are genuinely healthier—e.g. if this is instant noodles, suggest healthier noodles; if biscuits, healthier biscuits; if chips, healthier chips.)
-
-Format alternatives exactly like this on new lines:
-- Product Name 1 (short, practical reason why it is a better choice)
-- Product Name 2 (short, practical reason why it is a better choice)
-
-IMPORTANT: Both alternatives MUST belong to the exact same food category as the scanned item.`;
-
         const completion = await callWithRetry(async () => {
           return await groqClient.chat.completions.create({
             messages: [
-              {
-                role: "system",
-                content: "You are a knowledgeable, approachable registered nutritionist. Write in natural, fluent, professional everyday English—warm and direct, never robotic, formulaic, or preachy. Avoid cliché phrases like 'Let me be honest', 'Here is the truth', or 'Good news!'. Never mention 'doctor'. Always recommend healthier alternatives within the exact same food category."
-              },
-              {
-                role: "user",
-                content: prompt
-              }
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt }
             ],
-            model: model,
-            temperature: 0.65,
-            max_tokens: 1500,
+            model,
+            response_format: { type: 'json_object' },
+            temperature: 0.4,
+            max_tokens: 1500
           });
         }, 2, 1000);
-        
-        response = completion.choices[0]?.message?.content;
-        
-        if (response && response.trim().length > 100) {
-          console.log(`✅ Success with model: ${model}`);
-          
-          const cleanSection = (text) => text.replace(/^\*+\s*|\s*\*+$/g, '').replace(/\*\*/g, '').trim();
 
-          // Parse response (handles optional markdown ** wrappers around labels)
-          const summaryMatch = response.match(/\*{0,2}SUMMARY:\*{0,2}\s*([\s\S]*?)(?=\*{0,2}HEALTH_DETAILS:|\*{0,2}ALTERNATIVES:|$)/i);
-          const healthMatch = response.match(/\*{0,2}HEALTH_DETAILS:\*{0,2}\s*([\s\S]*?)(?=\*{0,2}ALTERNATIVES:|$)/i);
-          const alternativesMatch = response.match(/\*{0,2}ALTERNATIVES:\*{0,2}\s*([\s\S]*?)$/i);
-          
-          summary = summaryMatch && cleanSection(summaryMatch[1])
-            ? cleanSection(summaryMatch[1])
-            : getFallbackSummary(analysisResult);
-          
-          if (healthMatch && cleanSection(healthMatch[1])) {
-            const healthText = cleanSection(healthMatch[1]);
-            if (isUnhealthy) {
-              harmfulDetails = [healthText];
-            } else {
-              goodDetails = [healthText];
-            }
-          } else {
-            harmfulDetails = getHarmfulDetails(harmfulIngredients);
-            goodDetails = getGoodDetails(goodIngredients);
-          }
-          
-          // Parse alternatives from Groq response
-          if (alternativesMatch) {
-            const altText = alternativesMatch[1].trim();
-            const altLines = altText.split(/\n/).map(l => l.replace(/^[\s•\-*]+/, '').trim()).filter(line => line.length > 5);
-            for (let line of altLines) {
-              const cleanedLine = line.replace(/\*\*/g, '').trim();
-              let productName = '';
-              let description = '';
-              const parenMatch = cleanedLine.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
-              const dashMatch = cleanedLine.match(/^(.*?)\s+[–—-]\s+(.+)$/);
-              if (parenMatch) {
-                productName = parenMatch[1].trim();
-                description = parenMatch[2].trim();
-              } else if (dashMatch) {
-                productName = dashMatch[1].trim();
-                description = dashMatch[2].trim();
-              } else {
-                productName = cleanedLine;
-                description = 'Healthier alternative';
-              }
-              if (productName) {
-                alternatives.push({
-                  name: productName,
-                  description: description || 'Healthier alternative',
-                  link: `https://www.amazon.in/s?k=${encodeURIComponent(productName)}`
-                });
-              }
-              if (alternatives.length >= 2) break;
-            }
-          }
-          
-          break;
+        const rawContent = completion?.choices?.[0]?.message?.content;
+        const validated = parseAndValidateAiResponse(rawContent, ingredientsText, analysisResult, productInfo);
+
+        if (validated.valid) {
+          console.log(`✅ Success with model: ${model}`);
+          return {
+            ...validated.data,
+            modelUsed: model
+          };
         }
+
+        console.log(`⚠️ Model ${model} returned invalid/inconsistent output (${validated.reason}), trying next model...`);
       } catch (error) {
         console.log(`⚠️ Model ${model} failed:`, error.message);
-        continue;
       }
     }
-    
-    // If Groq didn't provide alternatives, use fallback
-    if (alternatives.length === 0) {
-      const altContext = productLabel ? `${productLabel} ${ingredientsText}` : ingredientsText;
-      alternatives = getAlternativeFromProductType(altContext, harmfulIngredients, score);
-    }
-    
-    if (response && response.length > 100) {
-      return {
-        summary: summary,
-        harmfulDetails: harmfulDetails,
-        goodDetails: goodDetails,
-        alternatives: alternatives
-      };
-    } else {
-      console.log('⚠️ All models failed, using fallback');
-      return getFallbackExplanation(ingredientsText, analysisResult, productInfo);
-    }
-    
+
+    console.log('⚠️ All Groq models unavailable or failed validation, using deterministic fallback');
+    return {
+      ...getFallbackExplanation(ingredientsText, analysisResult, productInfo),
+      modelUsed: 'deterministic_fallback'
+    };
   } catch (error) {
     console.error('❌ Groq Error:', error.message);
-    return getFallbackExplanation(ingredientsText, analysisResult, productInfo);
+    return {
+      ...getFallbackExplanation(ingredientsText, analysisResult, productInfo),
+      modelUsed: 'deterministic_fallback'
+    };
   }
 };
 
 // ============================================================
-// PRODUCT TYPE DETECTION & SAME-CATEGORY ALTERNATIVES
-// (All your existing fallback functions remain the same)
+// DETERMINISTIC CATEGORY ALTERNATIVES & EXPLANATION FALLBACK
 // ============================================================
 
 function getAlternativeFromProductType(ingredientsText, harmfulIngredients, score) {
-  const text = ingredientsText.toLowerCase();
+  const text = (ingredientsText || '').toLowerCase();
   const alternatives = [];
-  
+
+  if (score >= 7.5) {
+    return alternatives;
+  }
+
+  // CARBONATED SOFT DRINKS / COLA / SODA
+  if (/\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|sprite|fanta|thums up)\b/.test(text)) {
+    alternatives.push({
+      name: 'Unsweetened Sparkling Water',
+      description: 'General beverage suggestion; check labels for zero added sugar and zero sweeteners',
+      link: 'https://www.amazon.in/s?k=Unsweetened+Sparkling+Water'
+    });
+    alternatives.push({
+      name: 'Plain Tender Coconut Water',
+      description: 'General beverage suggestion; check labels to confirm no added sugar',
+      link: 'https://www.amazon.in/s?k=Tender+Coconut+Water+No+Added+Sugar'
+    });
+    return alternatives;
+  }
+
   // BISCUIT / COOKIE
-  if (text.includes('biscuit') || text.includes('cookie') || text.includes('oreo') || 
-      text.includes('parle') || text.includes('digestive') || text.includes('glucose') ||
-      text.includes('marie') || text.includes('good day') || text.includes('nutrichoice')) {
+  if (/\b(biscuit|cookie|oreo|parle|marie|digestive|glucose|good day|nutrichoice)\b/.test(text)) {
     alternatives.push({
-      name: "McVitie's Digestive Biscuits",
-      description: "Whole wheat, more fiber, less sugar than cream biscuits",
-      link: "https://www.amazon.in/s?k=McVitie%27s+Digestive+Biscuits"
+      name: 'Whole Wheat Digestive Biscuits',
+      description: 'General biscuit-category suggestion; check labels for whole-grain flour, lower sugar, and no palm oil',
+      link: 'https://www.amazon.in/s?k=Whole+Wheat+Digestive+Biscuits'
     });
     alternatives.push({
-      name: "Britannia NutriChoice Digestive",
-      description: "High fiber, multigrain, lower sugar content",
-      link: "https://www.amazon.in/s?k=NutriChoice+Digestive+Biscuits"
+      name: 'Oats & Multigrain Biscuits',
+      description: 'General biscuit-category suggestion; compare fiber and added sugar per 100g on the pack',
+      link: 'https://www.amazon.in/s?k=Oats+Multigrain+Biscuits'
     });
     return alternatives;
   }
-  
-  // CHIPS / CRISPS
-  else if (text.includes('chip') || text.includes('crisp') || text.includes('lays') || 
-           text.includes('potato') || text.includes('namkeen') || text.includes('bhujia')) {
+
+  // CHIPS / NAMKEEN / BHUJIA
+  if (/\b(chip|crisp|lays|lay's|bhujia|namkeen|besan|moth dal|potato flakes)\b/.test(text)) {
     alternatives.push({
-      name: "Baked Lay's Chips",
-      description: "75% less fat than regular potato chips, baked not fried",
-      link: "https://www.amazon.in/s?k=Baked+Lays+Chips"
+      name: 'Baked Whole-Grain Chips',
+      description: 'General snack-category suggestion; compare total fat, saturated fat, and sodium per 100g',
+      link: 'https://www.amazon.in/s?k=Baked+Multigrain+Chips'
     });
     alternatives.push({
-      name: "Too Yumm! Baked Chips",
-      description: "Baked not fried, multigrain, less oil",
-      link: "https://www.amazon.in/s?k=Too+Yumm+Baked+Chips"
+      name: 'Unsalted Roasted Chickpeas (Chana)',
+      description: 'General savoury snack suggestion; check labels for low added salt and minimal oil',
+      link: 'https://www.amazon.in/s?k=Roasted+Chana+Unsalted'
     });
     return alternatives;
   }
-  
+
   // CHOCOLATE
-  else if (text.includes('chocolate') || text.includes('cocoa') || text.includes('cacao')) {
+  if (/\b(chocolate|cocoa|cacao)\b/.test(text)) {
     alternatives.push({
-      name: "Lindt Excellence 70% Dark Chocolate",
-      description: "Less sugar, more antioxidants, same chocolate taste",
-      link: "https://www.amazon.in/s?k=Lindt+70+Dark+Chocolate"
-    });
-    alternatives.push({
-      name: "Amul Dark Chocolate 55%",
-      description: "Indian brand with less sugar and no palm oil",
-      link: "https://www.amazon.in/s?k=Amul+Dark+Chocolate"
+      name: '70%+ Dark Chocolate',
+      description: 'General chocolate suggestion; check the nutrition panel for lower added sugar per 100g',
+      link: 'https://www.amazon.in/s?k=70+Dark+Chocolate'
     });
     return alternatives;
   }
-  
+
   // BREAD
-  else if (text.includes('bread') || text.includes('bun') || text.includes('pav') || text.includes('toast')) {
+  if (/\b(bread|bun|pav|toast)\b/.test(text)) {
     alternatives.push({
-      name: "Whole Wheat Brown Bread",
-      description: "More fiber than white bread, same bread",
-      link: "https://www.amazon.in/s?k=Whole+Wheat+Bread"
-    });
-    alternatives.push({
-      name: "Multigrain Bread",
-      description: "Rich in protein and fiber, healthier than white bread",
-      link: "https://www.amazon.in/s?k=Multigrain+Bread"
+      name: '100% Whole Wheat Bread',
+      description: 'General bread suggestion; verify whole wheat flour is the first ingredient and check sodium',
+      link: 'https://www.amazon.in/s?k=100+Whole+Wheat+Bread'
     });
     return alternatives;
   }
-  
-  // NOODLES / MAGGI
-  else if (text.includes('noodle') || text.includes('maggi') || text.includes('pasta')) {
+
+  // NOODLES / PASTA
+  if (/\b(noodle|noodles|maggi|pasta)\b/.test(text)) {
     alternatives.push({
-      name: "Whole Wheat Pasta",
-      description: "More fiber, lower glycemic index than white pasta",
-      link: "https://www.amazon.in/s?k=Whole+Wheat+Pasta"
+      name: 'Whole-Wheat Atta Noodles',
+      description: 'General noodle suggestion; compare sodium and saturated fat per 100g on the label',
+      link: 'https://www.amazon.in/s?k=Whole+Wheat+Atta+Noodles'
     });
     alternatives.push({
-      name: "Oats Noodles",
-      description: "Oat based, high fiber, lower fat than instant noodles",
-      link: "https://www.amazon.in/s?k=Oats+Noodles"
-    });
-    return alternatives;
-  }
-  
-  // CEREAL / OATS
-  else if (text.includes('cereal') || text.includes('cornflakes') || text.includes('oat') || text.includes('muesli')) {
-    alternatives.push({
-      name: "Kellogg's Oats",
-      description: "High fiber, low sugar, heart healthy",
-      link: "https://www.amazon.in/s?k=Kellogg+Oats"
-    });
-    alternatives.push({
-      name: "Muesli with Nuts & Seeds",
-      description: "Whole grains, nuts, seeds - natural energy, less sugar",
-      link: "https://www.amazon.in/s?k=Muesli+Nuts+Seeds"
+      name: 'Millet or Oats Noodles',
+      description: 'General noodle suggestion; check labels for non-palm oils and moderate seasoning sodium',
+      link: 'https://www.amazon.in/s?k=Millet+Noodles'
     });
     return alternatives;
   }
-  
-  // JUICE / SODA
-  else if (text.includes('juice') || text.includes('soda') || text.includes('coke') || text.includes('pepsi')) {
+
+  // BREAKFAST CEREAL / CORN FLAKES / OATS
+  if (/\b(corn flakes|cornflakes|corn grits|cereal|oat|oats|muesli)\b/.test(text)) {
     alternatives.push({
-      name: "Raw Pressery Cold Pressed Juice",
-      description: "No added sugar, real fruit juice, no preservatives",
-      link: "https://www.amazon.in/s?k=Raw+Pressery+Juice"
+      name: 'Plain Rolled Oats',
+      description: 'General breakfast-cereal suggestion; single whole-grain ingredient with no added sugar or salt',
+      link: 'https://www.amazon.in/s?k=Plain+Rolled+Oats'
     });
     alternatives.push({
-      name: "Fresh Coconut Water",
-      description: "Natural hydration, no sugar, electrolytes",
-      link: "https://www.amazon.in/s?k=Fresh+Coconut+Water"
-    });
-    return alternatives;
-  }
-  
-  // DEFAULT
-  else {
-    alternatives.push({
-      name: "Roasted Makhana (Fox Nuts)",
-      description: "Low calorie, high protein, natural crunchy snack",
-      link: "https://www.amazon.in/s?k=Roasted+Makhana"
-    });
-    alternatives.push({
-      name: "Mixed Nuts & Seeds",
-      description: "Healthy fats, protein, natural energy",
-      link: "https://www.amazon.in/s?k=Mixed+Nuts+Seeds"
+      name: 'No-Added-Sugar Muesli',
+      description: 'General breakfast-cereal suggestion; check the label for whole grains and low added sugars',
+      link: 'https://www.amazon.in/s?k=No+Added+Sugar+Muesli'
     });
     return alternatives;
   }
+
+  // JUICE
+  if (/\b(juice)\b/.test(text)) {
+    alternatives.push({
+      name: '100% Cold-Pressed Juice (No Added Sugar)',
+      description: 'General juice suggestion; check ingredients to confirm 100% fruit with no added sugar',
+      link: 'https://www.amazon.in/s?k=100+Percent+Fruit+Juice+No+Added+Sugar'
+    });
+    return alternatives;
+  }
+
+  // No fabricated snack alternative when product category cannot be reliably identified
+  return alternatives;
 }
 
-function getHarmfulDetails(harmfulIngredients) {
+function getHarmfulDetails(harmfulIngredients, nutrition = null) {
   const details = [];
-  if (harmfulIngredients && harmfulIngredients.includes('high sugar')) {
-    details.push('Added sugars digest quickly, which can trigger sharp blood sugar spikes followed by energy dips and extra empty calories.');
+  if (harmfulIngredients && harmfulIngredients.some(h => h.includes('sugar'))) {
+    const sugarNote = nutrition && typeof nutrition.sugar === 'number'
+      ? `At ${nutrition.sugar}g sugar (${nutrition.basisLabel || 'per 100g'}), frequent intake can cause quick blood glucose rises and excess calories.`
+      : 'Added sugars digest quickly, which can trigger blood sugar spikes and extra calories with little nutritional value.';
+    details.push(sugarNote);
   }
-  if (harmfulIngredients && harmfulIngredients.includes('high sodium')) {
-    details.push('Elevated sodium levels can promote water retention and put extra strain on blood pressure over time.');
+  if (harmfulIngredients && harmfulIngredients.some(h => h.includes('sodium'))) {
+    const sodiumNote = nutrition && typeof nutrition.sodium === 'number'
+      ? `Sodium is ${nutrition.sodium}mg (${nutrition.basisLabel || 'per 100g'}), which contributes significantly toward daily salt intake and blood pressure load.`
+      : 'Elevated sodium levels can promote water retention and put extra strain on blood pressure over time.';
+    details.push(sodiumNote);
   }
-  if (harmfulIngredients && harmfulIngredients.includes('palm oil')) {
-    details.push('Palm oil is relatively high in saturated fat, which can raise LDL (bad) cholesterol if consumed frequently.');
+  if (harmfulIngredients && harmfulIngredients.some(h => h.includes('palm'))) {
+    details.push('Palm oil / palmolein is relatively high in saturated fat, which can raise LDL (bad) cholesterol if eaten often.');
+  }
+  if (harmfulIngredients && harmfulIngredients.some(h => h.includes('saturated fat'))) {
+    details.push('Elevated saturated fat levels can contribute to higher LDL cholesterol when consumed frequently.');
   }
   if (harmfulIngredients && harmfulIngredients.includes('artificial colors')) {
-    details.push('Synthetic food dyes add visual appeal without offering any nutritional benefit.');
+    details.push('Synthetic food dyes add visual appeal without offering nutritional benefit.');
   }
   if (details.length === 0 && harmfulIngredients && harmfulIngredients.length > 0) {
-    let ingredientList = harmfulIngredients.join(', ');
-    details.push(`Contains ${ingredientList}, which are best kept to moderate portions in an everyday diet.`);
+    details.push(`Flagged factors (${harmfulIngredients.join(', ')}) are best kept to moderate portions in a balanced diet.`);
   }
   return details;
 }
 
-function getGoodDetails(goodIngredients) {
+function getGoodDetails(goodIngredients, nutrition = null) {
   const details = [];
-  if (goodIngredients && goodIngredients.includes('fiber')) {
-    details.push('Dietary fiber supports healthy digestion, keeps you fuller for longer, and helps steady blood sugar.');
+  if (goodIngredients && goodIngredients.some(g => g.includes('fiber'))) {
+    details.push('Dietary fiber supports healthy digestion, promotes fullness, and helps steady blood sugar.');
   }
-  if (goodIngredients && goodIngredients.includes('protein')) {
-    details.push('Protein helps preserve muscle tissue and increases satiety between meals.');
+  if (goodIngredients && goodIngredients.some(g => g.includes('protein'))) {
+    details.push('Protein supports muscle maintenance and increases satiety between meals.');
   }
   if (goodIngredients && goodIngredients.includes('whole grains')) {
     details.push('Whole grains provide slower-releasing energy along with natural micronutrients and fiber.');
@@ -403,42 +456,50 @@ function getGoodDetails(goodIngredients) {
     details.push('Minimal artificial additives make this a cleaner, less heavily processed choice.');
   }
   if (details.length === 0 && goodIngredients && goodIngredients.length > 0) {
-    let ingredientList = goodIngredients.join(', ');
-    details.push(`Includes ${ingredientList}, which contribute meaningful nutritional value.`);
+    details.push(`Beneficial elements (${goodIngredients.join(', ')}) contribute helpful nutritional value.`);
   }
   return details;
 }
 
-function getFallbackSummary(analysisResult) {
+function getFallbackSummary(analysisResult, productInfo = {}) {
   const score = analysisResult.score;
   const harmful = analysisResult.harmfulIngredients || [];
-  
+  const label = formatProductLabel(productInfo) || 'This product';
+
   if (score >= 7) {
-    return `This product earns a solid ${score}/10 thanks to a balanced, largely wholesome ingredient list. It fits comfortably into a regular, health-conscious diet.`;
+    return `${label} earns a solid ${score}/10 based on the available ingredient and nutrition data, making it a reasonable option for regular consumption.`;
   } else if (score >= 4) {
     const concern = harmful.length > 0
       ? `mainly due to ${harmful.join(', ')}`
       : 'with limited overall nutritional density';
-    return `This item lands in the middle at ${score}/10, ${concern}. It works fine as an occasional choice, especially when paired with whole foods.`;
+    return `${label} scores ${score}/10 (${concern}). It fits best as an occasional choice alongside less processed whole foods.`;
   } else {
     const concern = harmful.length > 0
       ? `driven primarily by ${harmful.join(', ')}`
       : 'due to heavily processed ingredients';
-    return `Scoring ${score}/10, this product is best enjoyed only occasionally, ${concern}. Choosing a less processed option will offer better everyday nutrition.`;
+    return `${label} scores ${score}/10, ${concern}. Enjoying it occasionally and pairing with whole foods is a practical approach.`;
   }
 }
 
 const getFallbackExplanation = (ingredientsText, analysisResult, productInfo = {}) => {
   const productLabel = formatProductLabel(productInfo);
-  const altContext = productLabel ? `${productLabel} ${ingredientsText}` : ingredientsText;
+  const altContext = productLabel ? `${productLabel} ${ingredientsText || ''}` : (ingredientsText || '');
   const alternatives = getAlternativeFromProductType(altContext, analysisResult.harmfulIngredients || [], analysisResult.score);
-  
+  const nutrition = productInfo.nutrition || null;
+
   return {
-    summary: getFallbackSummary(analysisResult),
-    harmfulDetails: getHarmfulDetails(analysisResult.harmfulIngredients || []),
-    goodDetails: getGoodDetails(analysisResult.goodIngredients || []),
-    alternatives: alternatives
+    summary: getFallbackSummary(analysisResult, productInfo),
+    harmfulDetails: getHarmfulDetails(analysisResult.harmfulIngredients || [], nutrition),
+    goodDetails: getGoodDetails(analysisResult.goodIngredients || [], nutrition),
+    alternatives
   };
 };
 
-module.exports = { getGroqExplanation };
+module.exports = {
+  getGroqExplanation,
+  getFallbackExplanation,
+  parseAndValidateAiResponse,
+  buildStructuredFacts,
+  getConfiguredModels,
+  getAlternativeFromProductType
+};

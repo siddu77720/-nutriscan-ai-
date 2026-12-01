@@ -107,23 +107,212 @@ class BarcodeService {
   }
 
   /**
+   * Convert value to finite number or null (preserves 0!)
+   */
+  toFiniteNumber(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  /**
+   * Round to fixed decimal places safely
+   */
+  roundNumber(val, decimals = 1) {
+    if (val === null || val === undefined) return null;
+    const factor = Math.pow(10, decimals);
+    return Math.round(val * factor) / factor;
+  }
+
+  /**
+   * Decode common HTML entities in Open Food Facts ingredient strings
+   */
+  decodeHtmlEntities(text) {
+    if (!text || typeof text !== 'string') return '';
+    return text
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Normalize Open Food Facts nutriments with strict unit conversion and reference basis tracking.
+   * Never guesses ambiguous energy units, never substitutes total fat for saturated fat,
+   * and converts sodium grams to mg (or explicitly derives from salt / 2.5 when sodium is missing).
+   */
+  extractNutrition(product) {
+    const nutriments = product?.nutriments || {};
+    const dataPer = (product?.nutrition_data_per || '').toLowerCase().trim();
+    const servingSize = product?.serving_size ? String(product.serving_size).trim() : null;
+
+    const has100gKeys = [
+      'energy-kcal_100g',
+      'energy-kj_100g',
+      'energy_100g',
+      'sugars_100g',
+      'sodium_100g',
+      'salt_100g',
+      'fat_100g',
+      'saturated-fat_100g',
+      'proteins_100g',
+      'fiber_100g',
+      'carbohydrates_100g'
+    ].some(k => this.toFiniteNumber(nutriments[k]) !== null);
+
+    const hasServingKeys = [
+      'energy-kcal_serving',
+      'energy-kj_serving',
+      'energy_serving',
+      'sugars_serving',
+      'sodium_serving',
+      'salt_serving',
+      'fat_serving',
+      'saturated-fat_serving',
+      'proteins_serving',
+      'fiber_serving',
+      'carbohydrates_serving'
+    ].some(k => this.toFiniteNumber(nutriments[k]) !== null);
+
+    let suffix = '_100g';
+    let basis = 'unknown';
+    let basisLabel = 'Reference basis unknown';
+
+    if (has100gKeys && dataPer !== 'serving') {
+      suffix = '_100g';
+      if (dataPer === '100ml') {
+        basis = 'per_100ml';
+        basisLabel = 'per 100 ml';
+      } else {
+        basis = 'per_100g';
+        basisLabel = 'per 100 g';
+      }
+    } else if (hasServingKeys) {
+      suffix = '_serving';
+      basis = 'per_serving';
+      basisLabel = servingSize ? `per serving (${servingSize})` : 'per serving';
+    } else if (has100gKeys) {
+      suffix = '_100g';
+      basis = dataPer === '100ml' ? 'per_100ml' : 'per_100g';
+      basisLabel = dataPer === '100ml' ? 'per 100 ml' : 'per 100 g';
+    }
+
+    const getField = (key) => this.toFiniteNumber(nutriments[`${key}${suffix}`]);
+
+    // 1. Energy conversion: prefer energy-kcal, else convert energy-kj / 4.184
+    let calories = null;
+    let caloriesSource = null;
+    const kcalVal = getField('energy-kcal');
+    const kjVal = getField('energy-kj');
+    const genericEnergy = getField('energy');
+    const energyUnit = (nutriments.energy_unit || '').toLowerCase().trim();
+
+    if (kcalVal !== null) {
+      calories = this.roundNumber(kcalVal, 1);
+      caloriesSource = `energy-kcal${suffix}`;
+    } else if (kjVal !== null) {
+      calories = this.roundNumber(kjVal / 4.184, 1);
+      caloriesSource = `converted_kj${suffix}`;
+    } else if (genericEnergy !== null) {
+      // In Open Food Facts, normalized energy_100g / energy_serving is kJ unless energy-kcal was set
+      if (suffix === '_100g' || suffix === '_serving') {
+        calories = this.roundNumber(genericEnergy / 4.184, 1);
+        caloriesSource = `converted_energy_kj${suffix}`;
+      } else if (energyUnit === 'kcal') {
+        calories = this.roundNumber(genericEnergy, 1);
+        caloriesSource = 'energy_value_kcal';
+      } else if (energyUnit === 'kj') {
+        calories = this.roundNumber(genericEnergy / 4.184, 1);
+        caloriesSource = 'energy_value_kj';
+      }
+    } else {
+      // Fallback only if _value is explicitly kcal or kJ and no 100g/serving key existed
+      const fallbackEnergyVal = this.toFiniteNumber(nutriments.energy_value);
+      if (fallbackEnergyVal !== null && !has100gKeys && !hasServingKeys) {
+        if (energyUnit === 'kcal') {
+          calories = this.roundNumber(fallbackEnergyVal, 1);
+          caloriesSource = 'energy_value_kcal';
+        } else if (energyUnit === 'kj') {
+          calories = this.roundNumber(fallbackEnergyVal / 4.184, 1);
+          caloriesSource = 'energy_value_kj';
+        }
+      }
+    }
+
+    // 2. Sodium conversion: normalized OFF sodium_100g / sodium_serving is in grams -> * 1000 for mg
+    let sodium = null;
+    let sodiumDerived = false;
+    const sodiumG = getField('sodium');
+    const saltG = getField('salt');
+
+    if (sodiumG !== null) {
+      sodium = this.roundNumber(sodiumG * 1000, 1);
+      sodiumDerived = false;
+    } else if (!has100gKeys && !hasServingKeys) {
+      const rawSodiumVal = this.toFiniteNumber(nutriments.sodium_value);
+      const sodiumUnit = (nutriments.sodium_unit || '').toLowerCase().trim();
+      if (rawSodiumVal !== null) {
+        if (sodiumUnit === 'mg') {
+          sodium = this.roundNumber(rawSodiumVal, 1);
+        } else if (sodiumUnit === 'g') {
+          sodium = this.roundNumber(rawSodiumVal * 1000, 1);
+        }
+      }
+    }
+
+    // If sodium is still unavailable but salt is available, derive sodium = salt / 2.5 (EU/OFF standard: salt = sodium * 2.5)
+    if (sodium === null && saltG !== null) {
+      sodium = this.roundNumber((saltG / 2.5) * 1000, 1);
+      sodiumDerived = true;
+    }
+
+    // 3. Fat separation: never substitute total fat for saturated fat
+    const fat = this.roundNumber(getField('fat'), 2);
+    const saturatedFat = this.roundNumber(getField('saturated-fat'), 2);
+
+    // 4. Other normalized nutrients (preserving 0 values)
+    const sugar = this.roundNumber(getField('sugars'), 2);
+    const protein = this.roundNumber(getField('proteins'), 2);
+    const fiber = this.roundNumber(getField('fiber'), 2);
+    const carbohydrates = this.roundNumber(getField('carbohydrates'), 2);
+    const salt = this.roundNumber(saltG, 3);
+
+    return {
+      calories,
+      caloriesSource,
+      sugar,
+      sodium,
+      sodiumDerived,
+      salt,
+      fat,
+      saturatedFat,
+      protein,
+      fiber,
+      carbohydrates,
+      basis,
+      basisLabel,
+      servingSize
+    };
+  }
+
+  /**
    * Format product data consistently
    * Check if ingredients are available
    */
   formatProductData(product, barcode) {
-    // Extract ingredients
+    // Extract and clean ingredients
     let ingredients = product.ingredients_text || 
                      product.ingredients_text_en || 
                      product.ingredients || 
                      '';
 
-    // Clean ingredients
-    ingredients = ingredients
-      .replace(/\s+/g, ' ')
-      .trim();
+    ingredients = this.decodeHtmlEntities(ingredients);
 
-    // Extract nutrition data
-    const nutriments = product.nutriments || {};
+    // Extract normalized nutrition data
+    const nutrition = this.extractNutrition(product);
 
     // CHECK: Are ingredients available?
     const hasIngredients = ingredients && ingredients.length > 5;
@@ -148,7 +337,7 @@ class BarcodeService {
                product.image_front_url || 
                '',
         ingredients: '',
-        nutrition: {},
+        nutrition: nutrition,
         summary: `${product.product_name || 'Product'} by ${product.brands || 'Unknown Brand'}`,
         categories: product.categories || '',
         labels: product.labels || '',
@@ -162,7 +351,7 @@ class BarcodeService {
       };
     }
 
-    // Return full product with ingredients
+    // Return full product with normalized ingredients and nutrition
     return {
       success: true,
       hasIngredients: true,
@@ -177,32 +366,7 @@ class BarcodeService {
              product.image_front_url || 
              '',
       ingredients: ingredients,
-      nutrition: {
-        calories: nutriments.energy_value || 
-                  nutriments.energy || 
-                  null,
-        sugar: nutriments.sugars_value || 
-               nutriments.sugars || 
-               null,
-        sodium: nutriments.sodium_value || 
-                nutriments.sodium || 
-                null,
-        fat: nutriments.fat_value || 
-             nutriments.fat || 
-             null,
-        saturatedFat: nutriments.saturated_fat_value || 
-                      nutriments.saturated_fat || 
-                      null,
-        protein: nutriments.proteins_value || 
-                 nutriments.proteins || 
-                 null,
-        fiber: nutriments.fiber_value || 
-               nutriments.fiber || 
-               null,
-        carbohydrates: nutriments.carbohydrates_value || 
-                       nutriments.carbohydrates || 
-                       null
-      },
+      nutrition: nutrition,
       summary: this.generateSummary(product),
       categories: product.categories || '',
       labels: product.labels || '',
@@ -289,20 +453,24 @@ class BarcodeService {
    */
   calculateQuickScore(nutriments) {
     if (!nutriments) return 5;
-    
+
+    const nutrition = this.extractNutrition({ nutriments, nutrition_data_per: '100g' });
     let score = 5;
-    
-    if (nutriments.sugars_value > 15) score -= 2;
-    else if (nutriments.sugars_value > 8) score -= 1;
-    
-    if (nutriments.sodium_value > 600) score -= 2;
-    else if (nutriments.sodium_value > 400) score -= 1;
-    
-    if (nutriments.proteins_value > 10) score += 1.5;
-    
-    if (nutriments.fiber_value > 5) score += 1;
-    
-    return Math.max(0, Math.min(10, Math.round(score * 10) / 10));
+
+    if (nutrition.sugar !== null) {
+      if (nutrition.sugar > 15) score -= 2;
+      else if (nutrition.sugar > 8) score -= 1;
+    }
+
+    if (nutrition.sodium !== null) {
+      if (nutrition.sodium > 600) score -= 2;
+      else if (nutrition.sodium > 400) score -= 1;
+    }
+
+    if (nutrition.protein !== null && nutrition.protein > 10) score += 1.5;
+    if (nutrition.fiber !== null && nutrition.fiber > 5) score += 1;
+
+    return Math.max(1, Math.min(10, Math.round(score * 10) / 10));
   }
 
   /**

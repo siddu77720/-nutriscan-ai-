@@ -57,6 +57,16 @@ function hideBarcodeLoading() {
     document.getElementById('barcodeLoadingOverlay').style.display = 'none';
 }
 
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function showToast(message, type = 'info') {
     const toast = document.createElement('div');
     toast.className = `toast toast-${type}`;
@@ -528,15 +538,20 @@ function addCustomCondition() {
 
 function displayCustomConditions() {
     document.querySelectorAll('.custom-condition-tag').forEach(tag => tag.remove());
+    const grid = document.getElementById('conditionsGrid');
+    if (!grid) return;
     
     customConditions.forEach(condition => {
         const tag = document.createElement('div');
         tag.className = 'custom-condition-tag';
-        tag.innerHTML = `
-            <span>${condition}</span>
-            <i class="fas fa-times remove-condition" onclick="removeCustomCondition('${condition}')"></i>
-        `;
-        document.getElementById('conditionsGrid').appendChild(tag);
+        const span = document.createElement('span');
+        span.textContent = condition;
+        const removeIcon = document.createElement('i');
+        removeIcon.className = 'fas fa-times remove-condition';
+        removeIcon.addEventListener('click', () => removeCustomCondition(condition));
+        tag.appendChild(span);
+        tag.appendChild(removeIcon);
+        grid.appendChild(tag);
     });
 }
 
@@ -1320,6 +1335,175 @@ function displayIngredientsMissingUI(product) {
     resultContent.innerHTML = html;
 }
 
+const APP_REFERENCE_LIMITS = {
+    sugar: { limit: 25, unit: 'g', icon: '🍬', label: 'Sugar' },
+    sodium: { limit: 2000, unit: 'mg', icon: '🧂', label: 'Sodium' },
+    saturatedFat: { limit: 20, unit: 'g', icon: '🥩', label: 'Saturated Fat' }
+};
+
+function computeBreakdownItems(nutrition) {
+    if (!nutrition) return [];
+    const items = [];
+    const checks = [
+        { key: 'sugar', cfg: APP_REFERENCE_LIMITS.sugar },
+        { key: 'sodium', cfg: APP_REFERENCE_LIMITS.sodium },
+        { key: 'saturatedFat', cfg: APP_REFERENCE_LIMITS.saturatedFat }
+    ];
+
+    checks.forEach(({ key, cfg }) => {
+        const value = nutrition[key];
+        if (typeof value !== 'number' || !Number.isFinite(value)) return;
+
+        // Uncapped percentage for accurate display above 100%; barWidth clamped to 100%
+        const pct = Math.round((value / cfg.limit) * 100);
+        const barWidth = Math.min(Math.max(pct, 0), 100);
+
+        let status = 'low';
+        let statusText = 'Within Limit';
+        let statusEmoji = '🟢';
+        let color = '#16A34A';
+        let bgColor = '#e8f8ef';
+        let borderColor = '#16A34A';
+
+        if (pct > 100) {
+            status = 'high';
+            statusText = 'Exceeds Limit';
+            statusEmoji = '🔴';
+            color = '#EF4444';
+            bgColor = '#fde8e8';
+            borderColor = '#EF4444';
+        } else if (pct > 80) {
+            status = 'high';
+            statusText = 'Too High';
+            statusEmoji = '🔴';
+            color = '#EF4444';
+            bgColor = '#fde8e8';
+            borderColor = '#EF4444';
+        } else if (pct > 50) {
+            status = 'moderate';
+            statusText = 'Moderate';
+            statusEmoji = '🟡';
+            color = '#F59E0B';
+            bgColor = '#fef9e7';
+            borderColor = '#F59E0B';
+        }
+
+        items.push({
+            name: cfg.label,
+            icon: cfg.icon,
+            value,
+            limit: cfg.limit,
+            unit: cfg.unit,
+            pct,
+            barWidth,
+            status,
+            statusText,
+            statusEmoji,
+            color,
+            bgColor,
+            borderColor
+        });
+    });
+
+    return items;
+}
+
+function renderBreakdownSectionHtml(nutrition) {
+    const breakdownItems = computeBreakdownItems(nutrition);
+    if (breakdownItems.length === 0) return '';
+
+    const basisNote = nutrition.basisLabel && nutrition.basis !== 'unknown'
+        ? ` (${escapeHtml(nutrition.basisLabel)})`
+        : '';
+
+    let html = `<div class="info-card" style="background: #f8f9fa;"><h4><i class="fas fa-chart-pie"></i> Ingredient Breakdown${basisNote}</h4><div style="margin-top: 12px;">`;
+
+    breakdownItems.forEach((item) => {
+        html += `
+            <div style="background: ${item.bgColor}; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; border-left: 5px solid ${item.borderColor};">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                        <span style="font-size: 20px;">${item.icon}</span>
+                        <span style="font-weight: 600; font-size: 15px; color: #222;">${item.name}</span>
+                    </div>
+                    <div style="text-align: right;">
+                        <span style="font-size: 18px; font-weight: 700; color: ${item.color};">${item.value}</span>
+                        <span style="font-size: 13px; color: #888;"> / ${item.limit}${item.unit}</span>
+                    </div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 12px;">
+                    <div style="flex: 1; height: 10px; background: #e8e8e8; border-radius: 5px; overflow: hidden;">
+                        <div style="width: ${item.barWidth}%; height: 100%; background: ${item.color}; border-radius: 5px; transition: width 1s ease;"></div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 4px; min-width: 96px;">
+                        <span>${item.statusEmoji}</span>
+                        <span style="font-size: 12px; font-weight: 600; color: ${item.color};">${item.statusText}</span>
+                    </div>
+                </div>
+                <div style="display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: #888;">
+                    <span>App daily reference: ${item.limit}${item.unit}</span>
+                    <span><strong>${item.pct}%</strong> of reference limit</span>
+                </div>
+            </div>
+        `;
+    });
+
+    const highCount = breakdownItems.filter(i => i.status === 'high').length;
+    const modCount = breakdownItems.filter(i => i.status === 'moderate').length;
+    let summaryText = '';
+    if (highCount === 0 && modCount === 0) {
+        summaryText = '✅ Evaluated nutrients are within app daily reference limits.';
+    } else if (highCount > 0) {
+        summaryText = `⚠️ ${highCount} nutrient${highCount > 1 ? 's exceed' : ' exceeds'} 80% of the app daily reference limit.`;
+    } else {
+        summaryText = '⚖️ One or more nutrients are in the moderate range relative to app daily reference limits.';
+    }
+
+    html += `
+        <div style="background: white; border-radius: 10px; padding: 12px 16px; margin-top: 6px; border: 1px solid #e8e8e8;">
+            <p style="font-size: 13px; color: #444; margin: 0;">${summaryText}</p>
+            <p style="font-size: 11px; color: #777; margin: 6px 0 0 0;">App-defined reference values for informational comparison only; not a clinical or medical standard.</p>
+        </div>
+    </div></div>`;
+
+    return html;
+}
+
+function renderAlternativesSectionHtml(alternatives) {
+    if (!alternatives || alternatives.length === 0) return '';
+    let html = `
+        <div class="info-card" style="border: 2px solid #16A34A; background: linear-gradient(135deg, #f0faf0, #e8f5e9); padding: 16px;">
+            <h4 style="color: #16A34A; font-size: 16px;"><i class="fas fa-star" style="color: #FFD700;"></i> Healthier Alternatives <span style="font-size: 12px; color: #666; font-weight: normal;">— General Suggestions</span></h4>
+            <div style="display: grid; gap: 12px; margin-top: 10px;">
+    `;
+
+    const icons = ['🥇', '🥈', '🥉'];
+    alternatives.forEach((alt, index) => {
+        if (typeof alt === 'object' && alt.name) {
+            const productLink = alt.link || `https://www.amazon.in/s?k=${encodeURIComponent(alt.name)}`;
+            html += `
+                <div style="background: white; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); border-left: 4px solid ${index === 0 ? '#16A34A' : '#F59E0B'};">
+                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                        <span style="font-size: 22px;">${icons[index] || '⭐'}</span>
+                        <div style="flex: 1; min-width: 120px;">
+                            <strong style="font-size: 15px; color: #16A34A;">${escapeHtml(alt.name)}</strong>
+                            <p style="font-size: 13px; color: #555; margin: 3px 0 0 0;">${escapeHtml(alt.description || '')}</p>
+                        </div>
+                        <a href="${escapeHtml(productLink)}" target="_blank" rel="noopener noreferrer" style="background: #16A34A; color: white; padding: 6px 16px; border-radius: 20px; text-decoration: none; font-size: 12px; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;">
+                            <i class="fas fa-external-link-alt"></i> View
+                        </a>
+                    </div>
+                </div>
+            `;
+        } else if (typeof alt === 'string') {
+            html += `<p style="margin-bottom: 6px; font-size: 14px;"><i class="fas fa-check" style="color: #16A34A;"></i> ${escapeHtml(alt)}</p>`;
+        }
+    });
+
+    html += `</div><p style="font-size: 11px; color: #666; margin: 10px 0 0 0;">Suggestions only — always verify the package nutrition label; not medical advice.</p></div>`;
+    return html;
+}
+
 function displayBarcodeResults(data) {
     const resultContent = document.getElementById('barcodeResultContent');
     const product = data.product;
@@ -1350,242 +1534,65 @@ function displayBarcodeResults(data) {
     
     let html = `
         <div class="product-header" style="background: linear-gradient(135deg, #E6FBFA, #CFF5F3); padding: 16px; border-radius: 12px; margin-bottom: 16px;">
-            ${product.image ? `<img src="${product.image}" alt="${product.name}" style="max-width: 100px; max-height: 100px; object-fit: contain; display: block; margin: 0 auto 8px; border-radius: 8px;">` : ''}
-            <h3 style="text-align: center; margin: 8px 0 4px; font-size: 20px; color: #0B4F4E;">${product.name || 'Unknown Product'}</h3>
-            ${product.brand ? `<p style="text-align: center; color: #555; font-size: 15px; margin: 0;">🏷️ ${product.brand}</p>` : ''}
-            ${product.barcode ? `<p style="text-align: center; color: #888; font-size: 12px; margin: 4px 0 0;">📦 Barcode: ${product.barcode}</p>` : ''}
+            ${product.image ? `<img src="${escapeHtml(product.image)}" alt="${escapeHtml(product.name)}" style="max-width: 100px; max-height: 100px; object-fit: contain; display: block; margin: 0 auto 8px; border-radius: 8px;">` : ''}
+            <h3 style="text-align: center; margin: 8px 0 4px; font-size: 20px; color: #0B4F4E;">${escapeHtml(product.name || 'Unknown Product')}</h3>
+            ${product.brand ? `<p style="text-align: center; color: #555; font-size: 15px; margin: 0;">🏷️ ${escapeHtml(product.brand)}</p>` : ''}
+            ${product.barcode ? `<p style="text-align: center; color: #888; font-size: 12px; margin: 4px 0 0;">📦 Barcode: ${escapeHtml(product.barcode)}</p>` : ''}
+            <p style="text-align: center; color: #666; font-size: 11px; margin: 4px 0 0;">Source: ${escapeHtml(product.source || 'Open Food Facts')}</p>
         </div>
     `;
     
     if (product.nutrition) {
         const nutrition = product.nutrition;
-        let hasNutrition = false;
+        const basisText = nutrition.basisLabel && nutrition.basis !== 'unknown'
+            ? `<span style="font-size: 12px; color: #666; font-weight: normal;">(${escapeHtml(nutrition.basisLabel)})</span>`
+            : `<span style="font-size: 12px; color: #888; font-weight: normal;">(reference basis unknown)</span>`;
         let nutritionHtml = `
             <div class="info-card">
-                <h4><i class="fas fa-chart-bar"></i> Nutrition Information</h4>
+                <h4><i class="fas fa-chart-bar"></i> Nutrition Information ${basisText}</h4>
                 <div style="margin-top: 12px;">
         `;
         
         const nutritionItems = [
-            { key: 'calories', icon: '🔥', label: 'Calories', unit: 'kcal' },
-            { key: 'sugar', icon: '🍬', label: 'Sugar', unit: 'g' },
-            { key: 'sodium', icon: '🧂', label: 'Sodium', unit: 'mg' },
+            { key: 'calories', icon: '🔥', label: 'Energy', unit: 'kcal' },
+            { key: 'sugar', icon: '🍬', label: 'Sugars', unit: 'g' },
+            { key: 'sodium', icon: '🧂', label: 'Sodium', unit: 'mg', note: nutrition.sodiumDerived ? ' (derived from salt)' : '' },
+            { key: 'fat', icon: '🥑', label: 'Total Fat', unit: 'g' },
+            { key: 'saturatedFat', icon: '🥩', label: 'Saturated Fat', unit: 'g' },
             { key: 'protein', icon: '💪', label: 'Protein', unit: 'g' },
-            { key: 'fat', icon: '🥩', label: 'Fat', unit: 'g' },
-            { key: 'fiber', icon: '🌾', label: 'Fiber', unit: 'g' }
+            { key: 'fiber', icon: '🌾', label: 'Fiber', unit: 'g' },
+            { key: 'carbohydrates', icon: '🍞', label: 'Carbohydrates', unit: 'g' }
         ];
         
+        let anyAvailable = false;
         nutritionItems.forEach(item => {
-            if (nutrition[item.key] !== null && nutrition[item.key] !== undefined && nutrition[item.key] > 0) {
-                nutritionHtml += `
-                    <div style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #f0f0f0;">
-                        <span>${item.icon} ${item.label}</span>
-                        <span><strong>${nutrition[item.key]}</strong> ${item.unit}</span>
-                    </div>
-                `;
-                hasNutrition = true;
-            }
+            const val = nutrition[item.key];
+            const isAvailable = typeof val === 'number' && Number.isFinite(val);
+            if (isAvailable) anyAvailable = true;
+            const valueHtml = isAvailable
+                ? `<strong>${val}</strong> ${item.unit}${item.note ? `<small style="color:#666;">${item.note}</small>` : ''}`
+                : `<span style="color: #999; font-style: italic;">Unavailable</span>`;
+            nutritionHtml += `
+                <div style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #f0f0f0;">
+                    <span>${item.icon} ${item.label}</span>
+                    <span>${valueHtml}</span>
+                </div>
+            `;
         });
         
         nutritionHtml += '</div></div>';
-        
-        if (hasNutrition) {
+        if (anyAvailable) {
             html += nutritionHtml;
-        }
-    }
-    
-    if (product.nutrition) {
-        const nutrition = product.nutrition;
-        
-        const nutritionLimits = {
-            sugar: { limit: 25, unit: 'g', icon: '🍬', label: 'Sugar' },
-            sodium: { limit: 2000, unit: 'mg', icon: '🧂', label: 'Sodium' },
-            fat: { limit: 20, unit: 'g', icon: '🥩', label: 'Saturated Fat' }
-        };
-        
-        const breakdownItems = [];
-        
-        if (nutrition.sugar && nutrition.sugar > 0) {
-            const value = nutrition.sugar;
-            const limit = nutritionLimits.sugar.limit;
-            const pct = Math.min(Math.round((value / limit) * 100), 100);
-            let status = 'low';
-            let statusText = 'Good';
-            let statusEmoji = '🟢';
-            let color = '#16A34A';
-            let bgColor = '#e8f8ef';
-            let borderColor = '#16A34A';
-            
-            if (pct > 80) {
-                status = 'high';
-                statusText = 'Too High';
-                statusEmoji = '🔴';
-                color = '#EF4444';
-                bgColor = '#fde8e8';
-                borderColor = '#EF4444';
-            } else if (pct > 50) {
-                status = 'moderate';
-                statusText = 'Moderate';
-                statusEmoji = '🟡';
-                color = '#F59E0B';
-                bgColor = '#fef9e7';
-                borderColor = '#F59E0B';
-            }
-            
-            breakdownItems.push({
-                name: nutritionLimits.sugar.label,
-                icon: nutritionLimits.sugar.icon,
-                value: value,
-                limit: limit,
-                unit: nutritionLimits.sugar.unit,
-                pct: pct,
-                status: status,
-                statusText: statusText,
-                statusEmoji: statusEmoji,
-                color: color,
-                bgColor: bgColor,
-                borderColor: borderColor
-            });
-        }
-        
-        if (nutrition.sodium && nutrition.sodium > 0) {
-            const value = nutrition.sodium;
-            const limit = nutritionLimits.sodium.limit;
-            const pct = Math.min(Math.round((value / limit) * 100), 100);
-            let status = 'low';
-            let statusText = 'Good';
-            let statusEmoji = '🟢';
-            let color = '#16A34A';
-            let bgColor = '#e8f8ef';
-            let borderColor = '#16A34A';
-            
-            if (pct > 80) {
-                status = 'high';
-                statusText = 'Too High';
-                statusEmoji = '🔴';
-                color = '#EF4444';
-                bgColor = '#fde8e8';
-                borderColor = '#EF4444';
-            } else if (pct > 50) {
-                status = 'moderate';
-                statusText = 'Moderate';
-                statusEmoji = '🟡';
-                color = '#F59E0B';
-                bgColor = '#fef9e7';
-                borderColor = '#F59E0B';
-            }
-            
-            breakdownItems.push({
-                name: nutritionLimits.sodium.label,
-                icon: nutritionLimits.sodium.icon,
-                value: value,
-                limit: limit,
-                unit: nutritionLimits.sodium.unit,
-                pct: pct,
-                status: status,
-                statusText: statusText,
-                statusEmoji: statusEmoji,
-                color: color,
-                bgColor: bgColor,
-                borderColor: borderColor
-            });
-        }
-        
-        if (nutrition.fat && nutrition.fat > 0) {
-            const value = nutrition.fat;
-            const limit = nutritionLimits.fat.limit;
-            const pct = Math.min(Math.round((value / limit) * 100), 100);
-            let status = 'low';
-            let statusText = 'Good';
-            let statusEmoji = '🟢';
-            let color = '#16A34A';
-            let bgColor = '#e8f8ef';
-            let borderColor = '#16A34A';
-            
-            if (pct > 80) {
-                status = 'high';
-                statusText = 'Too High';
-                statusEmoji = '🔴';
-                color = '#EF4444';
-                bgColor = '#fde8e8';
-                borderColor = '#EF4444';
-            } else if (pct > 50) {
-                status = 'moderate';
-                statusText = 'Moderate';
-                statusEmoji = '🟡';
-                color = '#F59E0B';
-                bgColor = '#fef9e7';
-                borderColor = '#F59E0B';
-            }
-            
-            breakdownItems.push({
-                name: nutritionLimits.fat.label,
-                icon: nutritionLimits.fat.icon,
-                value: value,
-                limit: limit,
-                unit: nutritionLimits.fat.unit,
-                pct: pct,
-                status: status,
-                statusText: statusText,
-                statusEmoji: statusEmoji,
-                color: color,
-                bgColor: bgColor,
-                borderColor: borderColor
-            });
-        }
-        
-        if (breakdownItems.length > 0) {
-            html += `<div class="info-card" style="background: #f8f9fa;"><h4><i class="fas fa-chart-pie"></i> Ingredient Breakdown</h4><div style="margin-top: 12px;">`;
-            
-            breakdownItems.forEach((item) => {
-                html += `
-                    <div style="background: ${item.bgColor}; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; border-left: 5px solid ${item.borderColor};">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                            <div style="display: flex; align-items: center; gap: 8px;">
-                                <span style="font-size: 20px;">${item.icon}</span>
-                                <span style="font-weight: 600; font-size: 15px; color: #222;">${item.name}</span>
-                            </div>
-                            <div style="text-align: right;">
-                                <span style="font-size: 18px; font-weight: 700; color: ${item.color};">${item.value}</span>
-                                <span style="font-size: 13px; color: #888;"> / ${item.limit}${item.unit}</span>
-                            </div>
-                        </div>
-                        <div style="display: flex; align-items: center; gap: 12px;">
-                            <div style="flex: 1; height: 10px; background: #e8e8e8; border-radius: 5px; overflow: hidden;">
-                                <div style="width: ${item.pct}%; height: 100%; background: ${item.color}; border-radius: 5px; transition: width 1s ease;"></div>
-                            </div>
-                            <div style="display: flex; align-items: center; gap: 4px; min-width: 80px;">
-                                <span>${item.statusEmoji}</span>
-                                <span style="font-size: 12px; font-weight: 600; color: ${item.color};">${item.statusText}</span>
-                            </div>
-                        </div>
-                        <div style="display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: #888;">
-                            <span>Daily limit: ${item.limit}${item.unit}</span>
-                            <span>${item.pct}% of daily limit</span>
-                        </div>
-                    </div>
-                `;
-            });
-            
-            const highCount = breakdownItems.filter(i => i.status === 'high').length;
-            const lowCount = breakdownItems.filter(i => i.status === 'low').length;
-            let summaryText = '';
-            if (highCount === 0 && lowCount === breakdownItems.length) {
-                summaryText = '✅ All ingredients are within healthy limits!';
-            } else if (highCount > 0) {
-                summaryText = `⚠️ ${highCount} ingredient${highCount > 1 ? 's are' : ' is'} above recommended limit. Try to limit consumption.`;
-            } else {
-                summaryText = '⚖️ Some ingredients are moderate. Enjoy in moderation.';
-            }
-            
+        } else {
             html += `
-                <div style="background: white; border-radius: 10px; padding: 12px 16px; margin-top: 6px; border: 1px solid #e8e8e8;">
-                    <p style="font-size: 14px; color: #444; margin: 0;">${summaryText}</p>
+                <div class="info-card">
+                    <h4><i class="fas fa-chart-bar"></i> Nutrition Information</h4>
+                    <p style="font-size: 14px; color: #777; margin: 8px 0 0 0;">Numeric nutrient values are not available in Open Food Facts for this product.</p>
                 </div>
             `;
-            
-            html += `</div></div>`;
         }
+        
+        html += renderBreakdownSectionHtml(nutrition);
     }
     
     if (analysis && analysis.score !== undefined) {
@@ -1609,8 +1616,9 @@ function displayBarcodeResults(data) {
                     </svg>
                 </div>
                 <div style="margin-top: 8px;">
-                    <span style="font-size: 18px; padding: 8px 24px; border-radius: 30px; font-weight: 600; background: ${scoreColor}22; color: ${scoreColor};">${rating}</span>
+                    <span style="font-size: 18px; padding: 8px 24px; border-radius: 30px; font-weight: 600; background: ${scoreColor}22; color: ${scoreColor};">${escapeHtml(rating)}</span>
                 </div>
+                <p style="font-size: 11px; color: #777; margin: 10px 0 0 0;">Rule-based nutritional estimate for informational use only; not clinically validated.</p>
             </div>
         `;
     }
@@ -1624,8 +1632,8 @@ function displayBarcodeResults(data) {
             html += `
                 <div class="warning-card" style="margin-bottom: 12px; padding: 16px; border-radius: 12px; background: rgba(244, 67, 54, 0.05); border-left: 4px solid #EF4444;">
                     <i class="fas fa-heartbeat" style="color: #EF4444; margin-right: 8px;"></i>
-                    <strong>${warning.condition}</strong>
-                    <p style="margin-top: 4px; margin-bottom: 0; color: #555; font-size: 14px; line-height: 1.5;">${warning.warning}</p>
+                    <strong>${escapeHtml(warning.condition)}</strong>
+                    <p style="margin-top: 4px; margin-bottom: 0; color: #555; font-size: 14px; line-height: 1.5;">${escapeHtml(warning.warning)}</p>
                 </div>
             `;
         });
@@ -1633,13 +1641,13 @@ function displayBarcodeResults(data) {
     }
     
     if (explanation && explanation.summary) {
-        html += `<div class="info-card ai-insight-card"><div class="ai-insight-head"><span class="ai-insight-avatar"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="4.6" r="1.3" fill="currentColor"/><line x1="12" y1="5.9" x2="12" y2="7.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><rect x="5" y="7.8" width="14" height="11.2" rx="4.2" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.3"/><circle cx="9.4" cy="13.2" r="1.3" fill="currentColor"/><circle cx="14.6" cy="13.2" r="1.3" fill="currentColor"/><path d="M9.4 16.3c0.85 0.9 3.35 0.9 4.2 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="2.6" y1="12.5" x2="5" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="19" y1="12.5" x2="21.4" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></span><h4>AI Nutrition Analysis<small>Personalized insight</small></h4></div><p class="ai-insight-text">${explanation.summary}</p></div>`;
+        html += `<div class="info-card ai-insight-card"><div class="ai-insight-head"><span class="ai-insight-avatar"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="4.6" r="1.3" fill="currentColor"/><line x1="12" y1="5.9" x2="12" y2="7.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><rect x="5" y="7.8" width="14" height="11.2" rx="4.2" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.3"/><circle cx="9.4" cy="13.2" r="1.3" fill="currentColor"/><circle cx="14.6" cy="13.2" r="1.3" fill="currentColor"/><path d="M9.4 16.3c0.85 0.9 3.35 0.9 4.2 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="2.6" y1="12.5" x2="5" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="19" y1="12.5" x2="21.4" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></span><h4>AI Nutrition Analysis<small>Personalized insight</small></h4></div><p class="ai-insight-text">${escapeHtml(explanation.summary)}</p></div>`;
     }
     
     if (explanation && explanation.harmfulDetails && explanation.harmfulDetails.length > 0) {
         html += `<div class="info-card"><h4><i class="fas fa-skull-crossbones"></i> Ingredients to Limit</h4>`;
         explanation.harmfulDetails.forEach(detail => {
-            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #EF4444;"></i> ${detail}</p>`;
+            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #EF4444;"></i> ${escapeHtml(detail)}</p>`;
         });
         html += `</div>`;
     }
@@ -1647,7 +1655,7 @@ function displayBarcodeResults(data) {
     if (explanation && explanation.goodDetails && explanation.goodDetails.length > 0) {
         html += `<div class="info-card"><h4><i class="fas fa-check-circle"></i> Beneficial Ingredients</h4>`;
         explanation.goodDetails.forEach(detail => {
-            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #16A34A;"></i> ${detail}</p>`;
+            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #16A34A;"></i> ${escapeHtml(detail)}</p>`;
         });
         html += `</div>`;
     } else {
@@ -1661,85 +1669,40 @@ function displayBarcodeResults(data) {
         `;
     }
     
-    if (explanation && explanation.alternatives && explanation.alternatives.length > 0) {
-        html += `
-            <div class="info-card" style="border: 2px solid #16A34A; background: linear-gradient(135deg, #f0faf0, #e8f5e9); padding: 16px;">
-                <h4 style="color: #16A34A; font-size: 16px;"><i class="fas fa-star" style="color: #FFD700;"></i> Healthier Alternatives <span style="font-size: 12px; color: #666; font-weight: normal;">— Best Picks</span></h4>
-                <div style="display: grid; gap: 12px; margin-top: 10px;">
-        `;
-        
-        const icons = ['🥇', '🥈', '🥉'];
-        explanation.alternatives.forEach((alt, index) => {
-            if (typeof alt === 'object' && alt.name) {
-                const productLink = alt.link || `https://www.amazon.in/s?k=${encodeURIComponent(alt.name)}`;
-                html += `
-                    <div style="background: white; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); border-left: 4px solid ${index === 0 ? '#16A34A' : '#F59E0B'};">
-                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                            <span style="font-size: 22px;">${icons[index] || '⭐'}</span>
-                            <div style="flex: 1; min-width: 120px;">
-                                <strong style="font-size: 15px; color: #16A34A;">${alt.name}</strong>
-                                <p style="font-size: 13px; color: #555; margin: 3px 0 0 0;">${alt.description}</p>
-                            </div>
-                            <a href="${productLink}" target="_blank" rel="noopener noreferrer" style="background: #16A34A; color: white; padding: 6px 16px; border-radius: 20px; text-decoration: none; font-size: 12px; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;">
-                                <i class="fas fa-external-link-alt"></i> View
-                            </a>
-                        </div>
-                    </div>
-                `;
-            } else if (typeof alt === 'string') {
-                html += `<p style="margin-bottom: 6px; font-size: 14px;"><i class="fas fa-check" style="color: #16A34A;"></i> ${alt}</p>`;
-            }
-        });
-        
-        html += `</div></div>`;
-    }
+    html += renderAlternativesSectionHtml(explanation?.alternatives);
     
     resultContent.innerHTML = html;
 }
 
 function getIngredientData(type, analysis) {
-    const text = (analysis.extractedText || analysis.rawText || '').toLowerCase();
-    const limits = {
-        sugar: { limit: 25, unit: 'g', max: 50 },
-        sodium: { limit: 2000, unit: 'mg', max: 4000 },
-        fat: { limit: 20, unit: 'g', max: 40 }
+    // Only return genuine OCR-extracted numeric values; never fabricate placeholder numbers
+    const extracted = analysis?.extractedNutrition;
+    if (!extracted || typeof extracted !== 'object') return null;
+
+    const fieldMap = {
+        sugar: { key: 'sugar', limit: APP_REFERENCE_LIMITS.sugar.limit },
+        sodium: { key: 'sodium', limit: APP_REFERENCE_LIMITS.sodium.limit },
+        saturatedFat: { key: 'saturatedFat', limit: APP_REFERENCE_LIMITS.saturatedFat.limit }
     };
-    
-    let actual = null;
-    
-    if (type === 'sugar') {
-        const match = text.match(/(\d+\.?\d*)\s*g\s*sugar|sugar[:\s]*(\d+\.?\d*)\s*g/i);
-        if (match) actual = parseFloat(match[1] || match[2]) || 10;
-        else if (analysis.harmfulIngredients && analysis.harmfulIngredients.includes('high sugar')) actual = 35;
-        else if (analysis.goodIngredients && analysis.goodIngredients.includes('natural ingredients')) actual = 8;
-        else actual = 15;
-    } else if (type === 'sodium') {
-        const match = text.match(/(\d+\.?\d*)\s*mg\s*sodium|sodium[:\s]*(\d+\.?\d*)\s*mg/i);
-        if (match) actual = parseFloat(match[1] || match[2]) || 500;
-        else if (analysis.harmfulIngredients && analysis.harmfulIngredients.includes('high sodium')) actual = 2500;
-        else actual = 600;
-    } else if (type === 'fat') {
-        const match = text.match(/(\d+\.?\d*)\s*g\s*((saturated|trans)\s*)?fat/i);
-        if (match) actual = parseFloat(match[1]) || 8;
-        else if (analysis.harmfulIngredients && analysis.harmfulIngredients.includes('palm oil')) actual = 25;
-        else actual = 10;
-    }
-    
-    if (actual === null) return null;
-    
-    const limit = limits[type].limit;
-    const percentage = (actual / limit) * 100;
+
+    const spec = fieldMap[type];
+    if (!spec) return null;
+
+    const actual = extracted[spec.key];
+    if (typeof actual !== 'number' || !Number.isFinite(actual)) return null;
+
+    const pct = Math.round((actual / spec.limit) * 100);
     let status = 'low';
-    if (percentage > 80) status = 'high';
-    else if (percentage > 50) status = 'moderate';
-    
-    return { actual: Math.round(actual * 10) / 10, limit, status };
+    if (pct > 80) status = 'high';
+    else if (pct > 50) status = 'moderate';
+
+    return { actual: Math.round(actual * 10) / 10, limit: spec.limit, status, pct };
 }
 
 function displayResults(data) {
     const resultContent = document.getElementById('resultContent');
-    const analysis = data.analysis;
-    const explanation = data.explanation;
+    const analysis = data.analysis || {};
+    const explanation = data.explanation || {};
     
     const realScore = analysis.score !== undefined && analysis.score !== null ? analysis.score : 5;
     const demoRating = analysis.rating || 'Moderate';
@@ -1776,99 +1739,41 @@ function displayResults(data) {
                 </svg>
             </div>
             <div style="margin-top: 12px;">
-                <span class="rating-badge" style="font-size: 20px; padding: 10px 32px; border-radius: 30px; font-weight: 600; box-shadow: 0 2px 12px rgba(0,0,0,0.08); background: ${ratingBg}; color: ${ratingColor};">${demoRating}</span>
+                <span class="rating-badge" style="font-size: 20px; padding: 10px 32px; border-radius: 30px; font-weight: 600; box-shadow: 0 2px 12px rgba(0,0,0,0.08); background: ${ratingBg}; color: ${ratingColor};">${escapeHtml(demoRating)}</span>
             </div>
+            ${analysis.dataSource ? `<p style="font-size: 11px; color: #666; margin: 10px 0 0 0;">Source: ${escapeHtml(analysis.dataSource)}${typeof analysis.ocrConfidence === 'number' ? ` • Confidence: ${analysis.ocrConfidence}%` : ''}</p>` : ''}
+            <p style="font-size: 11px; color: #777; margin: 6px 0 0 0;">Rule-based nutritional estimate for informational use only; not clinically validated.</p>
         </div>
     `;
     
     if (analysis.warnings && analysis.warnings.length > 0) {
         html += `<div class="warning-section"><h4><i class="fas fa-exclamation-triangle"></i> Personalized Warnings</h4>`;
         analysis.warnings.forEach(warning => {
-            html += `<div class="warning-card"><i class="fas fa-heartbeat"></i><strong>${warning.condition}</strong><p>${warning.warning}</p></div>`;
+            html += `<div class="warning-card"><i class="fas fa-heartbeat"></i><strong>${escapeHtml(warning.condition)}</strong><p>${escapeHtml(warning.warning)}</p></div>`;
         });
         html += `</div>`;
     }
-    
-    html += `<div class="info-card" style="background: #f8f9fa;"><h4><i class="fas fa-chart-pie"></i> Ingredient Breakdown</h4><div style="margin-top: 12px;">`;
-    
-    const sugarData = getIngredientData('sugar', analysis);
-    const sodiumData = getIngredientData('sodium', analysis);
-    const fatData = getIngredientData('fat', analysis);
-    
-    const ingredients = [];
-    if (sugarData) ingredients.push({ name: 'Sugar', icon: '🍬', data: sugarData });
-    if (sodiumData) ingredients.push({ name: 'Sodium', icon: '🧂', data: sodiumData });
-    if (fatData) ingredients.push({ name: 'Saturated Fat', icon: '🥩', data: fatData });
-    
-    if (ingredients.length > 0) {
-        ingredients.forEach((item) => {
-            const data = item.data;
-            const pct = Math.min((data.actual / data.limit) * 100, 100);
-            const color = data.status === 'high' ? '#EF4444' : data.status === 'moderate' ? '#F59E0B' : '#16A34A';
-            const bgColor = data.status === 'high' ? '#fde8e8' : data.status === 'moderate' ? '#fef9e7' : '#e8f8ef';
-            const borderColor = data.status === 'high' ? '#EF4444' : data.status === 'moderate' ? '#F59E0B' : '#16A34A';
-            const statusEmoji = data.status === 'high' ? '🔴' : data.status === 'moderate' ? '🟡' : '🟢';
-            const statusTextIng = data.status === 'high' ? 'Too High' : data.status === 'moderate' ? 'Moderate' : 'Good';
-            
-            html += `
-                <div style="background: ${bgColor}; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; border-left: 5px solid ${borderColor};">
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <span style="font-size: 20px;">${item.icon}</span>
-                            <span style="font-weight: 600; font-size: 15px; color: #222;">${item.name}</span>
-                        </div>
-                        <div style="text-align: right;">
-                            <span style="font-size: 18px; font-weight: 700; color: ${color};">${data.actual}</span>
-                            <span style="font-size: 13px; color: #888;"> / ${data.limit}g</span>
-                        </div>
-                    </div>
-                    <div style="display: flex; align-items: center; gap: 12px;">
-                        <div style="flex: 1; height: 10px; background: #e8e8e8; border-radius: 5px; overflow: hidden; position: relative;">
-                            <div style="width: ${pct}%; height: 100%; background: ${color}; border-radius: 5px; transition: width 1s ease;"></div>
-                        </div>
-                        <div style="display: flex; align-items: center; gap: 4px; min-width: 80px;">
-                            <span>${statusEmoji}</span>
-                            <span style="font-size: 12px; font-weight: 600; color: ${color};">${statusTextIng}</span>
-                        </div>
-                    </div>
-                    <div style="display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: #888;">
-                        <span>Daily limit: ${data.limit}g</span>
-                        <span>${Math.round(pct)}% of daily limit</span>
-                    </div>
-                </div>
-            `;
-        });
-        
-        const highCount = ingredients.filter(i => i.data.status === 'high').length;
-        const lowCount = ingredients.filter(i => i.data.status === 'low').length;
-        let summaryText = '';
-        if (highCount === 0 && lowCount === ingredients.length) {
-            summaryText = '✅ All ingredients are within healthy limits!';
-        } else if (highCount > 0) {
-            summaryText = `⚠️ ${highCount} ingredient${highCount > 1 ? 's are' : ' is'} above recommended limit. Try to limit consumption.`;
-        } else {
-            summaryText = '⚖️ Some ingredients are moderate. Enjoy in moderation.';
-        }
-        
+
+    const ocrBreakdownHtml = renderBreakdownSectionHtml(analysis.extractedNutrition);
+    if (ocrBreakdownHtml) {
+        html += ocrBreakdownHtml;
+    } else {
         html += `
-            <div style="background: white; border-radius: 10px; padding: 12px 16px; margin-top: 6px; border: 1px solid #e8e8e8;">
-                <p style="font-size: 14px; color: #444; margin: 0;">${summaryText}</p>
+            <div class="info-card" style="background: #f8f9fa;">
+                <h4><i class="fas fa-chart-pie"></i> Ingredient Breakdown</h4>
+                <p style="color: #666; font-size: 13px; margin: 8px 0 0 0;">Numeric nutrient values could not be extracted from this label image. Score and warnings are based on the extracted ingredients list.</p>
             </div>
         `;
-    } else {
-        html += `<p style="color: #888; font-size: 14px; text-align: center; padding: 10px;">No specific ingredient data available.</p>`;
     }
     
-    html += `</div></div>`;
-    
     if (explanation.summary) {
-        html += `<div class="info-card ai-insight-card"><div class="ai-insight-head"><span class="ai-insight-avatar"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="4.6" r="1.3" fill="currentColor"/><line x1="12" y1="5.9" x2="12" y2="7.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><rect x="5" y="7.8" width="14" height="11.2" rx="4.2" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.3"/><circle cx="9.4" cy="13.2" r="1.3" fill="currentColor"/><circle cx="14.6" cy="13.2" r="1.3" fill="currentColor"/><path d="M9.4 16.3c0.85 0.9 3.35 0.9 4.2 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="2.6" y1="12.5" x2="5" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="19" y1="12.5" x2="21.4" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></span><h4>AI Nutrition Analysis<small>Personalized insight</small></h4></div><p class="ai-insight-text">${explanation.summary}</p></div>`;
+        html += `<div class="info-card ai-insight-card"><div class="ai-insight-head"><span class="ai-insight-avatar"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="4.6" r="1.3" fill="currentColor"/><line x1="12" y1="5.9" x2="12" y2="7.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><rect x="5" y="7.8" width="14" height="11.2" rx="4.2" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.3"/><circle cx="9.4" cy="13.2" r="1.3" fill="currentColor"/><circle cx="14.6" cy="13.2" r="1.3" fill="currentColor"/><path d="M9.4 16.3c0.85 0.9 3.35 0.9 4.2 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="2.6" y1="12.5" x2="5" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="19" y1="12.5" x2="21.4" y2="12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></span><h4>AI Nutrition Analysis<small>Personalized insight</small></h4></div><p class="ai-insight-text">${escapeHtml(explanation.summary)}</p></div>`;
     }
     
     if (explanation.harmfulDetails && explanation.harmfulDetails.length > 0) {
         html += `<div class="info-card"><h4><i class="fas fa-skull-crossbones"></i> Ingredients to Limit</h4>`;
         explanation.harmfulDetails.forEach(detail => {
-            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #EF4444;"></i> ${detail}</p>`;
+            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #EF4444;"></i> ${escapeHtml(detail)}</p>`;
         });
         html += `</div>`;
     }
@@ -1876,48 +1781,17 @@ function displayResults(data) {
     if (explanation.goodDetails && explanation.goodDetails.length > 0) {
         html += `<div class="info-card"><h4><i class="fas fa-check-circle"></i> Beneficial Ingredients</h4>`;
         explanation.goodDetails.forEach(detail => {
-            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #16A34A;"></i> ${detail}</p>`;
+            html += `<p style="margin-bottom: 10px; font-size: 14px;"><i class="fas fa-angle-right" style="color: #16A34A;"></i> ${escapeHtml(detail)}</p>`;
         });
         html += `</div>`;
     }
     
-    if (explanation.alternatives && explanation.alternatives.length > 0) {
-        html += `
-            <div class="info-card" style="border: 2px solid #16A34A; background: linear-gradient(135deg, #f0faf0, #e8f5e9); padding: 16px;">
-                <h4 style="color: #16A34A; font-size: 16px;"><i class="fas fa-star" style="color: #FFD700;"></i> Healthier Alternatives <span style="font-size: 12px; color: #666; font-weight: normal;">— Best Picks</span></h4>
-                <div style="display: grid; gap: 12px; margin-top: 10px;">
-        `;
-        
-        const icons = ['🥇', '🥈'];
-        explanation.alternatives.forEach((alt, index) => {
-            if (typeof alt === 'object' && alt.name) {
-                const productLink = alt.link || `https://www.amazon.in/s?k=${encodeURIComponent(alt.name)}`;
-                html += `
-                    <div style="background: white; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); border-left: 4px solid ${index === 0 ? '#16A34A' : '#F59E0B'};">
-                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                            <span style="font-size: 22px;">${icons[index] || '⭐'}</span>
-                            <div style="flex: 1; min-width: 120px;">
-                                <strong style="font-size: 15px; color: #16A34A;">${alt.name}</strong>
-                                <p style="font-size: 13px; color: #555; margin: 3px 0 0 0;">${alt.description}</p>
-                            </div>
-                            <a href="${productLink}" target="_blank" style="background: #16A34A; color: white; padding: 5px 14px; border-radius: 20px; text-decoration: none; font-size: 12px; white-space: nowrap;">
-                                <i class="fas fa-external-link-alt"></i> View
-                            </a>
-                        </div>
-                    </div>
-                `;
-            } else if (typeof alt === 'string') {
-                html += `<p style="margin-bottom: 6px; font-size: 14px;"><i class="fas fa-check" style="color: #16A34A;"></i> ${alt}</p>`;
-            }
-        });
-        
-        html += `</div></div>`;
-    }
+    html += renderAlternativesSectionHtml(explanation.alternatives);
     
     resultContent.innerHTML = html;
 }
 
-function saveToHistory(analysisData) {
+async function saveToHistory(analysisData) {
     if (!currentUser) return;
     
     let ingredientsText = '';
@@ -1925,24 +1799,10 @@ function saveToHistory(analysisData) {
         ingredientsText = analysisData.analysis.extractedText;
     } else if (analysisData.analysis && analysisData.analysis.rawText) {
         ingredientsText = analysisData.analysis.rawText;
-    } else if (analysisData.explanation && analysisData.explanation.summary) {
-        ingredientsText = analysisData.explanation.summary;
     } else if (analysisData.product && analysisData.product.ingredients) {
         ingredientsText = analysisData.product.ingredients;
     } else if (analysisData.product && analysisData.product.name) {
         ingredientsText = analysisData.product.name;
-    }
-    
-    if (!ingredientsText || ingredientsText.length < 10) {
-        if (analysisData.analysis && analysisData.analysis.harmfulIngredients && analysisData.analysis.harmfulIngredients.includes('high sugar')) {
-            ingredientsText = 'chocolate sugar sweet candy';
-        } else if (analysisData.analysis && analysisData.analysis.harmfulIngredients && analysisData.analysis.harmfulIngredients.includes('high sodium')) {
-            ingredientsText = 'chips salty crispy snack';
-        } else if (analysisData.product && analysisData.product.name) {
-            ingredientsText = analysisData.product.name;
-        } else {
-            ingredientsText = 'food snack product';
-        }
     }
     
     const historyItem = {
@@ -1955,6 +1815,13 @@ function saveToHistory(analysisData) {
         goodIngredients: analysisData.analysis.goodIngredients || [],
         warnings: analysisData.analysis.warnings || [],
         summary: analysisData.explanation?.summary || 'No summary',
+        harmfulDetails: analysisData.explanation?.harmfulDetails || [],
+        goodDetails: analysisData.explanation?.goodDetails || [],
+        alternatives: analysisData.explanation?.alternatives || [],
+        extractedNutrition: analysisData.analysis?.extractedNutrition || null,
+        dataSource: analysisData.analysis?.dataSource || analysisData.product?.source || null,
+        ocrConfidence: analysisData.analysis?.ocrConfidence ?? null,
+        product: analysisData.product || null,
         ingredientsText: ingredientsText
     };
     
@@ -1962,13 +1829,50 @@ function saveToHistory(analysisData) {
     history.unshift(historyItem);
     if (history.length > 50) history.pop();
     localStorage.setItem(`nutriscan_history_${currentUser.email}`, JSON.stringify(history));
+
+    const token = localStorage.getItem('nutriscan_token');
+    if (token && token !== 'null' && token !== 'undefined') {
+        try {
+            await fetch(`${API_URL}/history/save`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`
+                },
+                body: JSON.stringify({ scanData: historyItem })
+            });
+        } catch (e) {
+            // Local cache remains available if backend history save is offline
+        }
+    }
 }
 
-function loadHistory() {
+async function loadHistory() {
     if (!currentUser) return;
-    
-    const history = JSON.parse(localStorage.getItem(`nutriscan_history_${currentUser.email}`) || '[]');
+
+    const token = localStorage.getItem('nutriscan_token');
+    const userId = currentUser.id || currentUser._id;
+    let history = JSON.parse(localStorage.getItem(`nutriscan_history_${currentUser.email}`) || '[]');
+
+    if (token && token !== 'null' && token !== 'undefined' && userId) {
+        try {
+            const response = await fetch(`${API_URL}/history/${encodeURIComponent(userId)}`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (response.ok) {
+                const data = await response.json();
+                if (data.success && Array.isArray(data.history) && data.history.length > 0) {
+                    history = data.history;
+                    localStorage.setItem(`nutriscan_history_${currentUser.email}`, JSON.stringify(history));
+                }
+            }
+        } catch (e) {
+            // Fall back to local cache
+        }
+    }
+
     const container = document.getElementById('historyList');
+    if (!container) return;
     
     if (history.length === 0) {
         container.innerHTML = `<div class="empty-history"><i class="fas fa-history"></i><p>No scan history yet</p><p style="font-size:12px">Scan your first food label</p></div>`;
@@ -1977,18 +1881,19 @@ function loadHistory() {
     
     container.innerHTML = history.map(item => {
         let scoreClass = 'moderate';
-        if (item.score >= 8) scoreClass = 'healthy';
-        else if (item.score <= 4) scoreClass = 'unhealthy';
+        if (item.score >= 7) scoreClass = 'healthy';
+        else if (item.score < 4) scoreClass = 'unhealthy';
         
         const date = new Date(item.timestamp);
+        const title = item.product?.name ? `${item.product.name} — ` : '';
         return `
-            <div class="history-item" onclick='viewHistoryItem("${item.id}")'>
+            <div class="history-item" onclick='viewHistoryItem("${escapeHtml(item.id)}")'>
                 <div class="history-header">
                     <div class="history-score ${scoreClass}">${item.score}/10</div>
-                    <div class="history-date">${date.toLocaleDateString()}</div>
+                    <div class="history-date">${isNaN(date.getTime()) ? '' : date.toLocaleDateString()}</div>
                 </div>
-                <div class="history-rating ${scoreClass}">${item.rating}</div>
-                <div class="history-preview">${item.summary ? item.summary.substring(0, 80) : 'No details'}</div>
+                <div class="history-rating ${scoreClass}">${escapeHtml(title)}${escapeHtml(item.rating)}</div>
+                <div class="history-preview">${escapeHtml(item.summary ? item.summary.substring(0, 80) : 'No details')}</div>
                 ${item.warnings && item.warnings.length > 0 ? `<div class="history-warning"><i class="fas fa-exclamation-triangle"></i> ${item.warnings.length} warning(s)</div>` : ''}
             </div>
         `;
@@ -1996,55 +1901,40 @@ function loadHistory() {
 }
 
 function viewHistoryItem(itemId) {
+    if (!currentUser) return;
     const history = JSON.parse(localStorage.getItem(`nutriscan_history_${currentUser.email}`) || '[]');
-    const item = history.find(h => h.id === itemId);
+    const item = history.find(h => String(h.id) === String(itemId));
     
     if (item) {
-        let harmfulText = '';
-        if (item.harmfulIngredients && item.harmfulIngredients.length > 0) {
-            if (item.harmfulIngredients.includes('high sugar')) {
-                harmfulText = 'High sugar can spike your blood sugar levels. Too much sugar also adds empty calories that can cause weight gain over time.';
-            } else if (item.harmfulIngredients.includes('high sodium')) {
-                harmfulText = 'High sodium is not good for your blood pressure. It can make your heart work harder than it needs to.';
-            } else if (item.harmfulIngredients.includes('palm oil')) {
-                harmfulText = 'Palm oil contains saturated fats which can increase your bad cholesterol levels. This is not good for your heart health.';
-            } else {
-                harmfulText = `${item.harmfulIngredients.join(', ')} - These ingredients are not good for your health. Try to limit foods containing them.`;
-            }
-        }
-        
-        let goodText = '';
-        if (item.goodIngredients && item.goodIngredients.length > 0) {
-            if (item.goodIngredients.includes('fiber')) {
-                goodText = 'Fiber is great for your digestion. It helps you feel full longer and supports heart health.';
-            } else if (item.goodIngredients.includes('protein')) {
-                goodText = 'Protein is essential for building and repairing muscles. It also helps you feel satisfied after eating.';
-            } else if (item.goodIngredients.includes('natural ingredients')) {
-                goodText = 'Natural ingredients mean fewer artificial additives. This is generally better for your overall health.';
-            } else {
-                goodText = `${item.goodIngredients.join(', ')} - These ingredients are beneficial for your health.`;
-            }
-        }
-        
-        const fakeAnalysis = {
+        const savedPayload = {
             success: true,
+            product: item.product || null,
             analysis: {
                 score: item.score,
                 rating: item.rating,
                 ratingColor: item.ratingColor,
                 harmfulIngredients: item.harmfulIngredients || [],
                 goodIngredients: item.goodIngredients || [],
-                warnings: item.warnings || []
+                warnings: item.warnings || [],
+                extractedNutrition: item.extractedNutrition || null,
+                dataSource: item.dataSource || null,
+                ocrConfidence: item.ocrConfidence ?? null
             },
             explanation: {
-                summary: item.summary || (item.score >= 7 ? 'Good news! This product is actually good for your health.' : item.score >= 4 ? 'This product is okay but not great.' : 'Here is the truth - this product is not good for your health.'),
-                harmfulDetails: harmfulText ? [harmfulText] : [],
-                goodDetails: goodText ? [goodText] : [],
-                alternatives: []
+                summary: item.summary || 'Summary unavailable.',
+                harmfulDetails: item.harmfulDetails || [],
+                goodDetails: item.goodDetails || [],
+                alternatives: item.alternatives || []
             }
         };
-        displayResults(fakeAnalysis);
-        showPage('resultPage');
+
+        if (savedPayload.product) {
+            displayBarcodeResults(savedPayload);
+            showPage('barcodeResultPage');
+        } else {
+            displayResults(savedPayload);
+            showPage('resultPage');
+        }
     }
 }
 
@@ -2750,8 +2640,17 @@ function initEventListeners() {
             modal.appendChild(modalContent);
             document.body.appendChild(modal);
             
-            document.getElementById('confirmClearBtn').onclick = () => {
+            document.getElementById('confirmClearBtn').onclick = async () => {
                 localStorage.removeItem(`nutriscan_history_${currentUser.email}`);
+                const token = localStorage.getItem('nutriscan_token');
+                if (token && token !== 'null' && token !== 'undefined') {
+                    try {
+                        await fetch(`${API_URL}/history`, {
+                            method: 'DELETE',
+                            headers: { 'Authorization': `Bearer ${token}` }
+                        });
+                    } catch (e) {}
+                }
                 loadHistory();
                 showToast('History cleared successfully!', 'success');
                 modal.remove();

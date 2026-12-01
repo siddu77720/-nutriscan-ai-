@@ -26,7 +26,21 @@ const upload = multer({
 // ============================================
 // EXISTING ENDPOINT - Image OCR Analysis
 // ============================================
-router.post('/analyze', upload.single('image'), async (req, res) => {
+const handleUpload = (req, res, next) => {
+  upload.single('image')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        error: err.code === 'LIMIT_FILE_SIZE'
+          ? 'Image size must be 5MB or less'
+          : (err.message || 'Invalid image upload')
+      });
+    }
+    next();
+  });
+};
+
+router.post('/analyze', handleUpload, async (req, res) => {
   try {
     console.log('\n=========================================');
     console.log('🟢 NEW SCAN REQUEST RECEIVED');
@@ -39,13 +53,16 @@ router.post('/analyze', upload.single('image'), async (req, res) => {
     let healthConditions = [];
     if (req.body.healthConditions) {
       try {
-        healthConditions = JSON.parse(req.body.healthConditions);
+        const parsed = JSON.parse(req.body.healthConditions);
+        if (Array.isArray(parsed)) {
+          healthConditions = parsed.filter(c => typeof c === 'string');
+        }
         console.log('Health conditions:', healthConditions);
       } catch (e) {}
     }
     
     console.log('Running OCR on image...');
-    const ocrResult = await ocrService.extractIngredientsFromImage(req.file.buffer);
+    const ocrResult = await ocrService.extractIngredientsFromImage(req.file.buffer, req.file.mimetype);
     
     if (!ocrResult.success) {
       console.log('OCR Failed:', ocrResult.error);
@@ -55,7 +72,12 @@ router.post('/analyze', upload.single('image'), async (req, res) => {
     console.log('OCR Success. Text length:', ocrResult.extractedText.length);
     
     console.log('Analyzing ingredients...');
-    const analysis = analysisService.analyzeIngredients(ocrResult.extractedText, healthConditions);
+    const ingredientsForAnalysis = ocrResult.ingredientsText || ocrResult.extractedText;
+    const analysis = analysisService.analyzeIngredients(
+      ingredientsForAnalysis,
+      healthConditions,
+      ocrResult.extractedNutrition
+    );
     
     if (!analysis.success) {
       console.log('Analysis Failed:', analysis.error);
@@ -66,7 +88,14 @@ router.post('/analyze', upload.single('image'), async (req, res) => {
     console.log('📊 Rating:', analysis.rating);
     
     console.log('Getting AI explanation...');
-    const explanation = await getGroqExplanation(ocrResult.extractedText, analysis);
+    const explanation = await getGroqExplanation(
+      ingredientsForAnalysis,
+      analysis,
+      {
+        nutrition: ocrResult.extractedNutrition,
+        dataSource: 'ocr.space'
+      }
+    );
     
     console.log('✅ Sending response to client');
     
@@ -78,7 +107,15 @@ router.post('/analyze', upload.single('image'), async (req, res) => {
         ratingColor: analysis.ratingColor,
         harmfulIngredients: analysis.harmfulIngredients,
         goodIngredients: analysis.goodIngredients,
-        warnings: analysis.warnings
+        warnings: analysis.warnings,
+        scoreBreakdown: analysis.scoreBreakdown,
+        extractedText: ocrResult.extractedText,
+        rawText: ocrResult.rawText,
+        extractedNutrition: ocrResult.extractedNutrition,
+        missingFields: ocrResult.missingFields || [],
+        ocrConfidence: ocrResult.confidence,
+        confidenceSource: ocrResult.confidenceSource,
+        dataSource: ocrResult.source
       },
       explanation: explanation
     });
@@ -94,19 +131,23 @@ router.post('/analyze', upload.single('image'), async (req, res) => {
 // ============================================
 router.post('/analyze-text', async (req, res) => {
   try {
-    const { ingredientsText, healthConditions } = req.body;
+    const { ingredientsText, healthConditions } = req.body || {};
     
-    if (!ingredientsText || ingredientsText.length < 10) {
+    if (typeof ingredientsText !== 'string' || ingredientsText.trim().length < 10) {
       return res.status(400).json({ success: false, error: 'Enter valid ingredients (min 10 characters)' });
     }
+
+    const safeConditions = Array.isArray(healthConditions)
+      ? healthConditions.filter(c => typeof c === 'string')
+      : [];
     
-    const analysis = analysisService.analyzeIngredients(ingredientsText, healthConditions || []);
+    const analysis = analysisService.analyzeIngredients(ingredientsText, safeConditions);
     
     if (!analysis.success) {
       return res.status(400).json({ success: false, error: analysis.error });
     }
     
-    const explanation = await getGroqExplanation(ingredientsText, analysis);
+    const explanation = await getGroqExplanation(ingredientsText, analysis, { dataSource: 'manual_text' });
     
     res.json({
       success: true,
@@ -116,7 +157,8 @@ router.post('/analyze-text', async (req, res) => {
         ratingColor: analysis.ratingColor,
         harmfulIngredients: analysis.harmfulIngredients,
         goodIngredients: analysis.goodIngredients,
-        warnings: analysis.warnings
+        warnings: analysis.warnings,
+        scoreBreakdown: analysis.scoreBreakdown
       },
       explanation: explanation
     });
@@ -183,13 +225,24 @@ router.post('/barcode', async (req, res) => {
     console.log('🏷️ Brand:', product.brand);
     console.log('📊 Ingredients length:', product.ingredients?.length || 0);
     
-    // Analyze ingredients using existing analysis service
+    const safeConditions = Array.isArray(healthConditions)
+      ? healthConditions.filter(c => typeof c === 'string')
+      : [];
+
+    // Analyze ingredients + normalized nutrition using existing analysis service
     const analysis = analysisService.analyzeIngredients(
       product.ingredients || '',
-      healthConditions || []
+      safeConditions,
+      product.nutrition
     );
     
-    const productInfo = { name: product.name, brand: product.brand };
+    const productInfo = {
+      name: product.name,
+      brand: product.brand,
+      categories: product.categories,
+      nutrition: product.nutrition,
+      dataSource: product.source || 'Open Food Facts'
+    };
 
     if (!analysis.success) {
       console.log('⚠️ Analysis fallback: Using default analysis');
@@ -257,7 +310,8 @@ router.post('/barcode', async (req, res) => {
         image: product.image,
         ingredients: product.ingredients,
         nutrition: product.nutrition,
-        summary: product.summary
+        summary: product.summary,
+        source: product.source || 'Open Food Facts'
       },
       analysis: {
         score: analysis.score,
@@ -265,7 +319,8 @@ router.post('/barcode', async (req, res) => {
         ratingColor: analysis.ratingColor,
         harmfulIngredients: analysis.harmfulIngredients,
         goodIngredients: analysis.goodIngredients,
-        warnings: analysis.warnings
+        warnings: analysis.warnings,
+        scoreBreakdown: analysis.scoreBreakdown
       },
       explanation: explanation
     });
