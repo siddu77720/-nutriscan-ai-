@@ -60,7 +60,14 @@ const callWithRetry = async (fn, retries = 3, initialDelay = 1000) => {
   throw lastError;
 };
 
-const getGroqExplanation = async (ingredientsText, analysisResult) => {
+const formatProductLabel = (productInfo = {}) => {
+  const parts = [productInfo.brand, productInfo.name]
+    .map(v => (typeof v === 'string' ? v.trim() : ''))
+    .filter(v => v && !/^unknown (product|brand)$/i.test(v));
+  return [...new Set(parts)].join(' - ');
+};
+
+const getGroqExplanation = async (ingredientsText, analysisResult, productInfo = {}) => {
   try {
     console.log('\n📡 ===== GROQ API CALL STARTED =====');
     
@@ -68,7 +75,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult) => {
     
     if (!groqClient) {
       console.log('⚠️ Groq client not initialized, using fallback');
-      return getFallbackExplanation(ingredientsText, analysisResult);
+      return getFallbackExplanation(ingredientsText, analysisResult, productInfo);
     }
     
     let response = null;
@@ -81,6 +88,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult) => {
     const harmfulIngredients = analysisResult.harmfulIngredients || [];
     const goodIngredients = analysisResult.goodIngredients || [];
     const warnings = (analysisResult.warnings || []).map(w => typeof w === 'string' ? w : w.message).filter(Boolean);
+    const productLabel = formatProductLabel(productInfo);
     const isUnhealthy = score < 4;
     
     const activeModels = getConfiguredModels();
@@ -92,7 +100,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult) => {
       
       try {
         let prompt = `Analyze the following food product and write a clear, natural, human-sounding nutrition insight.
-
+${productLabel ? `\nProduct: ${productLabel}` : ''}
 Product ingredients: ${ingredientsText.substring(0, 800)}
 Overall score: ${score}/10
 Ingredients to watch: ${harmfulIngredients.join(', ') || 'None'}
@@ -204,7 +212,8 @@ IMPORTANT: Both alternatives MUST belong to the exact same food category as the 
     
     // If Groq didn't provide alternatives, use fallback
     if (alternatives.length === 0) {
-      alternatives = getAlternativeFromProductType(ingredientsText, harmfulIngredients, score);
+      const altContext = productLabel ? `${productLabel} ${ingredientsText}` : ingredientsText;
+      alternatives = getAlternativeFromProductType(altContext, harmfulIngredients, score);
     }
     
     if (response && response.length > 100) {
@@ -216,12 +225,12 @@ IMPORTANT: Both alternatives MUST belong to the exact same food category as the 
       };
     } else {
       console.log('⚠️ All models failed, using fallback');
-      return getFallbackExplanation(ingredientsText, analysisResult);
+      return getFallbackExplanation(ingredientsText, analysisResult, productInfo);
     }
     
   } catch (error) {
     console.error('❌ Groq Error:', error.message);
-    return getFallbackExplanation(ingredientsText, analysisResult);
+    return getFallbackExplanation(ingredientsText, analysisResult, productInfo);
   }
 };
 
@@ -419,8 +428,10 @@ function getFallbackSummary(analysisResult) {
   }
 }
 
-const getFallbackExplanation = (ingredientsText, analysisResult) => {
-  const alternatives = getAlternativeFromProductType(ingredientsText, analysisResult.harmfulIngredients || [], analysisResult.score);
+const getFallbackExplanation = (ingredientsText, analysisResult, productInfo = {}) => {
+  const productLabel = formatProductLabel(productInfo);
+  const altContext = productLabel ? `${productLabel} ${ingredientsText}` : ingredientsText;
+  const alternatives = getAlternativeFromProductType(altContext, analysisResult.harmfulIngredients || [], analysisResult.score);
   
   return {
     summary: getFallbackSummary(analysisResult),

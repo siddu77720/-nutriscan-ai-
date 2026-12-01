@@ -189,6 +189,8 @@ router.post('/barcode', async (req, res) => {
       healthConditions || []
     );
     
+    const productInfo = { name: product.name, brand: product.brand };
+
     if (!analysis.success) {
       console.log('⚠️ Analysis fallback: Using default analysis');
       // If analysis fails, create a basic analysis
@@ -207,7 +209,8 @@ router.post('/barcode', async (req, res) => {
       // Get AI explanation with fallback
       const explanation = await getGroqExplanation(
         product.ingredients || product.name,
-        fallbackAnalysis
+        fallbackAnalysis,
+        productInfo
       );
       
       return res.json({
@@ -239,7 +242,8 @@ router.post('/barcode', async (req, res) => {
     console.log('Getting AI explanation...');
     const explanation = await getGroqExplanation(
       product.ingredients || product.name,
-      analysis
+      analysis,
+      productInfo
     );
     
     console.log('✅ Sending barcode response to client');
