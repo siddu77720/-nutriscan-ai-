@@ -9,7 +9,9 @@ const { createRateLimiter } = require('./middleware/rateLimit');
 dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
-app.set('trust proxy', 1);
+if (process.env.VERCEL === '1' || process.env.TRUST_PROXY === 'true') {
+    app.set('trust proxy', 1);
+}
 
 // Basic HTTP security headers
 app.use((req, res, next) => {
@@ -88,10 +90,39 @@ const scanRoutes = require('./routes/scanRoutes');
 const userRoutes = require('./routes/userRoutes');
 const historyRoutes = require('./routes/historyRoutes');
 
-const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 60, message: 'Too many authentication requests. Please wait a few minutes.' });
-const scanLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 60, message: 'Too many scan requests. Please wait a few minutes.' });
+const authSensitiveLimiter = createRateLimiter({
+    policy: 'auth-sensitive',
+    windowMs: 15 * 60 * 1000,
+    max: 40,
+    message: 'Too many authentication attempts. Please wait a few minutes.'
+});
+const authSessionLimiter = createRateLimiter({
+    policy: 'auth-session',
+    windowMs: 15 * 60 * 1000,
+    max: 120,
+    message: 'Too many account requests. Please wait a few minutes.'
+});
+const scanLimiter = createRateLimiter({
+    policy: 'scan',
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    message: 'Too many scan requests. Please wait a few minutes.'
+});
 
-app.use('/api/auth', authLimiter, authRoutes);
+const authRouterLimiter = (req, res, next) => {
+    const cleanPath = (req.path || '/').replace(/\/+$/, '') || '/';
+    if (
+        cleanPath === '/login' ||
+        cleanPath === '/register' ||
+        cleanPath === '/forgot-password' ||
+        cleanPath.startsWith('/reset-password')
+    ) {
+        return authSensitiveLimiter(req, res, next);
+    }
+    return authSessionLimiter(req, res, next);
+};
+
+app.use('/api/auth', authRouterLimiter, authRoutes);
 app.use('/api/scan', scanLimiter, scanRoutes);
 app.use('/api/user', userRoutes);
 app.use('/api/history', historyRoutes);

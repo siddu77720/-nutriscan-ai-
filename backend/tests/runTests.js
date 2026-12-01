@@ -1,12 +1,14 @@
 // backend/tests/runTests.js - COMPREHENSIVE AUTOMATED TEST SUITE FOR NUTRISCAN AI
 const assert = require('assert');
 const path = require('path');
+const mongoose = require('mongoose');
 
 const barcodeService = require('../services/barcodeService');
 const analysisService = require('../services/analysisService');
 const ocrService = require('../services/ocrService');
 const groqService = require('../services/groqService');
-const { createRateLimiter } = require('../middleware/rateLimit');
+const { createRateLimiter, extractClientIp, RateLimitModel } = require('../middleware/rateLimit');
+const { connectDB } = require('../config/db');
 const { protect } = require('../middleware/auth');
 const authController = require('../controllers/authController');
 const offFixtures = require('./fixtures/off_products.json');
@@ -600,25 +602,288 @@ async function main() {
     assert.ok(fallbackRes.summary.length > 20);
   });
 
+  await test('Rejects unsupported high-sugar, high-sodium, and saturated-fat claims when numerical quantities are null', () => {
+    const highSugarNull = JSON.stringify({
+      summary: 'This product has high sugar content and should be avoided.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        highSugarNull,
+        'Wheat flour, sugar, water',
+        { score: 3.5, harmfulIngredients: ['high sugar'], goodIngredients: [] },
+        { name: 'Snack', nutrition: { sugar: null, sodium: null, saturatedFat: null } }
+      ).valid,
+      false
+    );
+
+    const highSodiumNull = JSON.stringify({
+      summary: 'This product has high sodium content that can impact blood pressure.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        highSodiumNull,
+        'Wheat flour, salt, water',
+        { score: 3.7, harmfulIngredients: ['high sodium'], goodIngredients: [] },
+        { name: 'Snack', nutrition: { sugar: null, sodium: null, saturatedFat: null } }
+      ).valid,
+      false
+    );
+
+    const satFatNull = JSON.stringify({
+      summary: 'This snack has high saturated fat and should be consumed sparingly.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        satFatNull,
+        'Potato, edible vegetable oil',
+        { score: 4.5, harmfulIngredients: [], goodIngredients: [] },
+        { name: 'Chips', nutrition: { fat: 35.5, saturatedFat: null } }
+      ).valid,
+      false
+    );
+  });
+
+  await test('Accepts qualified ingredient-presence statement when numerical sugar is unavailable', () => {
+    const qualified = JSON.stringify({
+      summary: 'This product contains sugar as an ingredient, but its quantity could not be established from the available label data.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    const res = groqService.parseAndValidateAiResponse(
+      qualified,
+      'Wheat flour, sugar, vegetable oil',
+      { score: 3.5, harmfulIngredients: ['high sugar'], goodIngredients: [] },
+      { name: 'Biscuit', nutrition: { sugar: null, sodium: null, saturatedFat: null } }
+    );
+    assert.strictEqual(res.valid, true);
+  });
+
+  await test('Rejects reference-basis mismatches (claiming per 100g when only per-serving exists, or vice versa)', () => {
+    const basisMismatch = JSON.stringify({
+      summary: 'This cereal contains 6 g sugar per 100 g and 160 kcal.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    const res = groqService.parseAndValidateAiResponse(
+      basisMismatch,
+      'Oats, almonds, honey',
+      { score: 5.5, harmfulIngredients: [], goodIngredients: [] },
+      { name: 'Granola', nutrition: { basis: 'per_serving', calories: null, sugar: null, servingNutrition: { calories: 160, sugar: 6 } } }
+    );
+    assert.strictEqual(res.valid, false);
+  });
+
+  await test('Rejects unverified refined flour claims and accepts valid verified explanations', () => {
+    const unverifiedMaida = JSON.stringify({
+      summary: 'Made with refined flour (maida) and corn grits, supplying 378 kcal per 100 g.',
+      harmfulDetails: [], goodDetails: [], alternatives: []
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        unverifiedMaida,
+        'Corn grits, sugar, salt',
+        { score: 4.3, harmfulIngredients: [], goodIngredients: [] },
+        { name: 'Corn Flakes', nutrition: { basis: 'per_100g', calories: 378, sugar: 9.2 } }
+      ).valid,
+      false
+    );
+
+    const validResp = JSON.stringify({
+      summary: 'This product provides 378 kcal and 9.2 g sugar per 100 g from corn grits and added sugar.',
+      harmfulDetails: ['Contains 9.2 g sugar per 100 g.'],
+      goodDetails: [],
+      alternatives: [{ name: 'Plain Rolled Oats', reason: 'General breakfast-cereal suggestion; compare the package nutrition panel.' }]
+    });
+    assert.strictEqual(
+      groqService.parseAndValidateAiResponse(
+        validResp,
+        'Corn grits, sugar, salt',
+        { score: 4.3, harmfulIngredients: [], goodIngredients: [] },
+        { name: 'Corn Flakes', nutrition: { basis: 'per_100g', calories: 378, sugar: 9.2 } }
+      ).valid,
+      true
+    );
+  });
+
+  await test('Controlled corrective retry succeeds on primary model when initial JSON has factual error', async () => {
+    let calls = 0;
+    const mockClient = {
+      chat: {
+        completions: {
+          create: async () => {
+            calls++;
+            if (calls === 1) {
+              return {
+                choices: [{
+                  message: {
+                    content: JSON.stringify({
+                      summary: 'This product has high sugar content and palm oil.',
+                      harmfulDetails: [], goodDetails: [], alternatives: []
+                    })
+                  }
+                }]
+              };
+            }
+            return {
+              choices: [{
+                message: {
+                  content: JSON.stringify({
+                    summary: 'This product contains sugar as an ingredient, though its exact sugar quantity could not be established.',
+                    harmfulDetails: [], goodDetails: [], alternatives: []
+                  })
+                }
+              }]
+            };
+          }
+        }
+      }
+    };
+    const res = await groqService.getGroqExplanation(
+      'Wheat flour, sugar, vegetable oil',
+      { score: 3.5, rating: 'Unhealthy', harmfulIngredients: ['high sugar'], goodIngredients: [], warnings: [] },
+      { name: 'Snack', nutrition: { sugar: null, sodium: null, saturatedFat: null } },
+      { groqClient: mockClient, models: ['openai/gpt-oss-120b'] }
+    );
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(res.modelUsed, 'openai/gpt-oss-120b');
+    assert.ok(res.summary.includes('could not be established'));
+  });
+
+  await test('Alternative validation: strips unverified comparative claims, rejects cross-category, verifies valid math comparisons', () => {
+    const scanned = { basis: 'per_100g', sugar: 20, sodium: 600, fat: 20, protein: 5 };
+
+    // Unsupported comparative claims -> sanitized to general suggestion
+    const altLowerSugar = groqService.validateAlternativeEntry(
+      { name: 'Whole-Wheat Biscuits', reason: 'Has lower sugar and less sodium' },
+      scanned, 'biscuit'
+    );
+    assert.strictEqual(altLowerSugar.comparisonVerified, false);
+    assert.strictEqual(altLowerSugar.isGeneralSuggestion, true);
+    assert.ok(!/lower sugar|less sodium/i.test(altLowerSugar.description));
+
+    const altPctFat = groqService.validateAlternativeEntry(
+      { name: 'Baked Chips', reason: 'Contains 50% less fat than regular chips' },
+      scanned, 'potato chips'
+    );
+    assert.strictEqual(altPctFat.comparisonVerified, false);
+    assert.ok(!/50% less fat/i.test(altPctFat.description));
+
+    // Cross-category rejection (snack suggested for Coca-Cola)
+    const crossCat = groqService.validateAlternativeEntry(
+      { name: 'Roasted Makhana', reason: 'General snack suggestion' },
+      { basis: 'per_100ml', sugar: 10.6 }, 'Coca-Cola Original Taste carbonated water'
+    );
+    assert.strictEqual(crossCat, null);
+
+    // Valid numerical comparison with verified same-basis data
+    const verifiedAlt = groqService.validateAlternativeEntry(
+      {
+        name: 'Baked Whole-Grain Chips',
+        reason: 'Contains 50% less fat and lower sodium',
+        verifiedNutrition: { basis: 'per_100g', fat: 10, sodium: 300 }
+      },
+      scanned, 'potato chips'
+    );
+    assert.strictEqual(verifiedAlt.comparisonVerified, true);
+    assert.strictEqual(verifiedAlt.isGeneralSuggestion, false);
+    assert.ok(verifiedAlt.description.includes('50% less fat'));
+
+    // Mismatched basis or false math -> stripped!
+    const falseMathAlt = groqService.validateAlternativeEntry(
+      {
+        name: 'Baked Whole-Grain Chips',
+        reason: 'Contains 50% less fat',
+        verifiedNutrition: { basis: 'per_100g', fat: 18 }
+      },
+      scanned, 'potato chips'
+    );
+    assert.strictEqual(falseMathAlt.comparisonVerified, false);
+    assert.ok(!/50% less fat/i.test(falseMathAlt.description));
+  });
+
   // =========================================================================
   // F. SECURITY, VALIDATION & RATE-LIMITING TESTS
   // =========================================================================
-  console.log('\n🔐 F. Security, Auth Validation & Rate-Limiting Tests');
+  console.log('\n🔐 F. Security, Auth Validation & Distributed Rate-Limiting Tests');
 
-  await test('Rate limiter enforces 429 after max requests in window', () => {
-    const limiter = createRateLimiter({ windowMs: 60000, max: 2, message: 'Rate limited' });
-    const req = { baseUrl: '/api/test', ip: '127.0.0.99', headers: {} };
-    let nextCount = 0;
-    let statusCode = null;
-    const res = {
-      setHeader: () => {},
-      status: (c) => { statusCode = c; return { json: () => {} }; }
+  await test('Rate limiter enforces 429 after max requests in window (auth & scan policies)', async () => {
+    let clock = 1000000;
+    const sharedMockStore = new Map();
+    const mockMongoInc = async (key) => {
+      const next = (sharedMockStore.get(key) || 0) + 1;
+      sharedMockStore.set(key, next);
+      return next;
     };
-    limiter(req, res, () => { nextCount++; });
-    limiter(req, res, () => { nextCount++; });
-    limiter(req, res, () => { nextCount++; });
+
+    const limiter = createRateLimiter({
+      policy: 'auth-test',
+      windowMs: 60000,
+      max: 2,
+      message: 'Rate limited',
+      nowFn: () => clock,
+      storeReadyFn: () => true,
+      mongoIncrementFn: mockMongoInc
+    });
+
+    const req = { socket: { remoteAddress: '127.0.0.99' }, headers: {} };
+    let nextCount = 0;
+    let lastStatus = null;
+    const headers = {};
+    const makeRes = () => ({
+      setHeader: (k, v) => { headers[k] = v; },
+      status: (c) => { lastStatus = c; return { json: () => {} }; }
+    });
+
+    await limiter(req, makeRes(), () => { nextCount++; });
+    await limiter(req, makeRes(), () => { nextCount++; });
+    await limiter(req, makeRes(), () => { nextCount++; });
     assert.strictEqual(nextCount, 2);
-    assert.strictEqual(statusCode, 429);
+    assert.strictEqual(lastStatus, 429);
+    assert.strictEqual(headers['X-RateLimit-Mode'], 'distributed-mongodb');
+
+    // Window expiration resets counter cleanly
+    clock += 61000;
+    await limiter(req, makeRes(), () => { nextCount++; });
+    assert.strictEqual(nextCount, 3);
+  });
+
+  await test('Spoofed X-Forwarded-For cannot bypass local IP or Vercel trusted-proxy IP extraction', () => {
+    const directReqA = { socket: { remoteAddress: '::ffff:203.0.113.10' }, headers: { 'x-forwarded-for': '1.1.1.1' } };
+    const directReqB = { socket: { remoteAddress: '::ffff:203.0.113.10' }, headers: { 'x-forwarded-for': '2.2.2.2' } };
+    assert.strictEqual(extractClientIp(directReqA, { trustProxy: false }), '203.0.113.10');
+    assert.strictEqual(extractClientIp(directReqB, { trustProxy: false }), '203.0.113.10');
+
+    // Behind Vercel proxy: leftmost client-spoofed IP is ignored; rightmost edge-injected IP is used
+    const vercelReqA = {
+      ip: '198.51.100.7',
+      headers: { 'x-forwarded-for': '9.9.9.9, 198.51.100.7', 'x-vercel-forwarded-for': '9.9.9.9, 198.51.100.7' }
+    };
+    const vercelReqB = {
+      ip: '198.51.100.7',
+      headers: { 'x-forwarded-for': '8.8.8.8, 198.51.100.7', 'x-vercel-forwarded-for': '8.8.8.8, 198.51.100.7' }
+    };
+    assert.strictEqual(extractClientIp(vercelReqA, { trustProxy: true }), '198.51.100.7');
+    assert.strictEqual(extractClientIp(vercelReqB, { trustProxy: true }), '198.51.100.7');
+  });
+
+  await test('Degraded fallback activates explicitly with header when MongoDB store is unavailable', async () => {
+    const limiter = createRateLimiter({
+      policy: 'degraded-test',
+      windowMs: 60000,
+      max: 2,
+      storeReadyFn: () => false
+    });
+    const req = { socket: { remoteAddress: '127.0.0.88' }, headers: {} };
+    const headers = {};
+    let nextCount = 0;
+    const res = {
+      setHeader: (k, v) => { headers[k] = v; },
+      status: () => ({ json: () => {} })
+    };
+    await limiter(req, res, () => { nextCount++; });
+    assert.strictEqual(nextCount, 1);
+    assert.strictEqual(headers['X-RateLimit-Mode'], 'degraded-fallback');
   });
 
   await test('Auth protect middleware rejects missing/invalid Bearer token with 401', async () => {
@@ -643,7 +908,74 @@ async function main() {
   });
 
   if (RUN_LIVE) {
-    console.log('\n🌐 G. Live API Verification (Open Food Facts + Groq Primary & Fallbacks)');
+    console.log('\n🌐 G. Live API & MongoDB Distributed Rate-Limit Verification');
+
+    await test('MongoDB distributed rate limiter: shares counters across two simulated serverless instances, handles concurrency atomically, and resets on expiry', async () => {
+      await connectDB(2, 1000);
+      const testPolicy = 'test_dist_' + Date.now();
+      let simNow = Date.now();
+
+      try {
+        // Two independent middleware instances simulating separate Vercel serverless functions
+        const instanceA = createRateLimiter({
+          policy: testPolicy,
+          windowMs: 60000,
+          max: 6,
+          nowFn: () => simNow
+        });
+        const instanceB = createRateLimiter({
+          policy: testPolicy,
+          windowMs: 60000,
+          max: 6,
+          nowFn: () => simNow
+        });
+
+        const makeReq = (spoof) => ({
+          socket: { remoteAddress: '203.0.113.55' },
+          headers: { 'x-forwarded-for': spoof }
+        });
+
+        const hit = (limiter, spoof) => new Promise((resolve) => {
+          const headers = {};
+          const res = {
+            setHeader: (k, v) => { headers[k] = v; },
+            status: (code) => ({ json: () => resolve({ status: code, headers }) })
+          };
+          limiter(makeReq(spoof), res, () => resolve({ status: 200, headers }));
+        });
+
+        // Fire 10 concurrent requests split across Instance A and Instance B with spoofed headers
+        const results = await Promise.all([
+          hit(instanceA, '1.1.1.1'),
+          hit(instanceB, '2.2.2.2'),
+          hit(instanceA, '3.3.3.3'),
+          hit(instanceB, '4.4.4.4'),
+          hit(instanceA, '5.5.5.5'),
+          hit(instanceB, '6.6.6.6'),
+          hit(instanceA, '7.7.7.7'),
+          hit(instanceB, '8.8.8.8'),
+          hit(instanceA, '9.9.9.9'),
+          hit(instanceB, '10.10.10.10')
+        ]);
+
+        const okCount = results.filter(r => r.status === 200).length;
+        const limitedCount = results.filter(r => r.status === 429).length;
+        assert.strictEqual(okCount, 6, `Expected 6 allowed across shared instances, got ${okCount}`);
+        assert.strictEqual(limitedCount, 4, `Expected 4 rate-limited (429), got ${limitedCount}`);
+        assert.ok(results.every(r => r.headers['X-RateLimit-Mode'] === 'distributed-mongodb'));
+
+        // Advance time past window expiration -> legitimate request succeeds
+        simNow += 65000;
+        const afterExpiry = await hit(instanceB, '11.11.11.11');
+        assert.strictEqual(afterExpiry.status, 200);
+      } finally {
+        await RateLimitModel.deleteMany({ policy: testPolicy });
+        if (mongoose.connection.readyState !== 0) {
+          await mongoose.connection.close();
+        }
+      }
+    });
+
     await test('Live Open Food Facts lookup succeeds for 8901058901511 (Maggi)', async () => {
       const liveProd = await barcodeService.getProductByBarcode('8901058901511');
       assert.strictEqual(liveProd.success, true);
