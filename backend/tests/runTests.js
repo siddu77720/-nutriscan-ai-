@@ -903,13 +903,16 @@ async function main() {
       { label: 'sugar', name: 'Whole-Wheat Biscuits', reason: 'Contains 5 g sugar.' },
       { label: 'sugar_wording', name: 'Oat Biscuits', reason: 'Sugar: only 5 g per pack.' },
       { label: 'calories', name: 'Baked Crackers', reason: 'Provides 120 calories.' },
+      { label: 'calories_kj', name: 'Baked Crackers', reason: 'Supplies 502 kJ of energy.' },
       { label: 'calories_hyphen', name: '120-calorie Oat Biscuits', reason: 'A 120-calorie biscuit option.' },
       { label: 'sodium', name: 'Oat Biscuits', reason: 'Contains 250 mg sodium.' },
+      { label: 'lower_sodium', name: 'Oat Biscuits', reason: 'Lower sodium alternative to standard biscuits.' },
       { label: 'protein', name: 'Multigrain Biscuits', reason: 'Contains 3 g protein.' },
       { label: 'protein_parens', name: 'Multigrain Biscuits', reason: 'High protein (3 g) option.' },
       { label: 'satfat', name: 'Digestive Biscuits', reason: 'Contains 2 g saturated fat.' },
       { label: 'fiber', name: 'Bran Biscuits', reason: 'Provides 8 g fiber.' },
       { label: 'pct_reduction', name: 'Oat Digestive Biscuits', reason: 'Provides 50% less fat than standard packs.' },
+      { label: 'pct_lower_in', name: 'Oat Digestive Biscuits', reason: '50% lower in sugar and lower sodium.' },
       { label: 'lower_sugar_and_name', name: 'Lower Sugar Oat Cookies (5g sugar, 120 calories)', reason: 'Only 5 grams of added sugar' },
       { label: 'healthier_than', name: 'Ragi Biscuits', reason: 'This product is healthier than Oreo for daily snacking.' },
       { label: 'alt_summary_field', name: 'Whole-Wheat Crackers', reason: 'General cracker suggestion.', nutritionSummary: 'Contains 4 g sugar and 150 mg sodium.' }
@@ -924,8 +927,8 @@ async function main() {
       assert.ok(out, `Expected sanitized general suggestion for case: ${tc.label}`);
       assert.strictEqual(out.isGeneralSuggestion, true);
       assert.strictEqual(out.comparisonVerified, false);
-      assert.ok(!/\d+\s*[-]?\s*(?:g|grams?|mg|kcal|calories?|calorie|%)/i.test(out.name), `Fabricated number leaked in name for ${tc.label}: ${out.name}`);
-      assert.ok(!/\b(5\s*g|4\s*g|120[\s-]*cal|250\s*mg|150\s*mg|3\s*g|2\s*g|8\s*g|50%|lower sugar|healthier)\b/i.test(out.description), `Unverified claim leaked in description for ${tc.label}: ${out.description}`);
+      assert.ok(!/\d+\s*[-]?\s*(?:g|grams?|mg|kj|kcal|calories?|calorie|%)/i.test(out.name), `Fabricated number leaked in name for ${tc.label}: ${out.name}`);
+      assert.ok(!/\b(5\s*g|4\s*g|120[\s-]*cal|502\s*kj|250\s*mg|150\s*mg|3\s*g|2\s*g|8\s*g|50%|lower\s+(?:in\s+)?(?:sugar|sodium)|healthier)\b/i.test(out.description), `Unverified claim leaked in description for ${tc.label}: ${out.description}`);
       assert.ok(/general suggestion/i.test(out.description));
     }
 
@@ -977,11 +980,23 @@ async function main() {
     assert.strictEqual(basisMismatch.isGeneralSuggestion, true);
     assert.ok(!/2 g sugar|fewer calories/i.test(basisMismatch.description));
 
-    // Case 9: Valid comparison with verified OFF product fixtures (Britannia Marie Gold vs Oreo, both per_100g)
+    // Case 8b: Both per_serving but conflicting serving sizes (30 g vs 50 g) -> rejected comparison
+    const diffServingWeights = groqService.validateAlternativeEntry(
+      {
+        name: 'Whole-Wheat Digestive Biscuits',
+        reason: 'Lower sugar per serving',
+        verifiedNutrition: { basis: 'per_serving', servingSize: '30 g', sugar: 3 }
+      },
+      { basis: 'per_serving', servingSize: '50 g', sugar: 12 },
+      'Oreo biscuit'
+    );
+    assert.strictEqual(diffServingWeights.comparisonVerified, false);
+
+    // Case 9: Valid comparison with verified OFF product fixtures (Britannia Marie Gold vs Oreo, both per_100g), incl. kJ equivalence
     const validFixtureComparison = groqService.validateAlternativeEntry(
       {
         name: marieFormatted.name,
-        reason: 'Provides 445 kcal, 21.2 g sugar, 7.9 g protein, and lower sugar per 100 g with higher protein.',
+        reason: 'Provides 1862 kJ (445 kcal), 21.2 g sugar, 7.9 g protein, and lower sugar per 100 g with higher protein.',
         verifiedNutrition: marieFormatted.nutrition
       },
       oreoFormatted.nutrition,
@@ -1000,6 +1015,19 @@ async function main() {
     assert.strictEqual(cleanGeneral.isGeneralSuggestion, true);
     assert.strictEqual(cleanGeneral.comparisonVerified, false);
     assert.ok(cleanGeneral.description.includes('General biscuit-category suggestion'));
+
+    // Case 15: Numerical values in product names that are NOT nutrition claims (pack size, brand numbers, time, serving label)
+    const nonNutritionNames = [
+      { name: '2-Minute Whole-Wheat Atta Noodles', reason: 'General noodle suggestion; compare sodium and oil on the pack.', ctx: 'Maggi 2-Minute Noodles' },
+      { name: 'Britannia 50-50 Crackers', reason: 'Lower sugar than regular cookies.', ctx: 'Oreo biscuit' },
+      { name: '7-Grain Digestive Biscuits (250 g pack)', reason: 'General biscuit suggestion; check the 30 g serving label.', ctx: 'Oreo biscuit' },
+      { name: '100% Rolled Oats Cereal (500 g)', reason: 'General cereal suggestion; inspect nutrition panel.', ctx: 'Corn Flakes cereal' }
+    ];
+    for (const tc of nonNutritionNames) {
+      const out = groqService.validateAlternativeEntry({ name: tc.name, reason: tc.reason }, oreoFormatted.nutrition, tc.ctx);
+      assert.ok(out, `Non-nutrition numbers should be preserved for ${tc.name}`);
+      assert.strictEqual(out.name, tc.name, `Product name number was wrongly stripped: ${out.name}`);
+    }
   });
 
   // =========================================================================
