@@ -10,20 +10,20 @@ const { isConnected, connectDB } = require('../config/db');
 // ============================================
 exports.register = async (req, res) => {
   try {
-    const { name, email, password } = req.body || {};
-
-    if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !email.trim() || typeof password !== 'string') {
-      return res.status(400).json({
-        success: false,
-        error: 'Please provide name, email, and password'
-      });
+    // ✅ Check DB connection first
+    if (!isConnected()) {
+      console.log('⚠️ DB not connected, reconnecting...');
+      await connectDB(3, 2000);
     }
 
-    const normalizedEmail = email.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    const { name, email, password } = req.body;
+
+    // Check if user already exists
+    const userExists = await User.findOne({ email: email.toLowerCase() });
+    if (userExists) {
       return res.status(400).json({
         success: false,
-        error: 'Please provide a valid email address'
+        error: 'Email already registered. Please login.'
       });
     }
 
@@ -35,25 +35,10 @@ exports.register = async (req, res) => {
       });
     }
 
-    // ✅ Check DB connection
-    if (!isConnected()) {
-      console.log('⚠️ DB not connected, reconnecting...');
-      await connectDB(3, 2000);
-    }
-
-    // Check if user already exists
-    const userExists = await User.findOne({ email: normalizedEmail });
-    if (userExists) {
-      return res.status(400).json({
-        success: false,
-        error: 'Email already registered. Please login.'
-      });
-    }
-
     // Create user
     const user = await User.create({
-      name: name.trim(),
-      email: normalizedEmail,
+      name,
+      email: email.toLowerCase(),
       password
     });
 
@@ -94,23 +79,16 @@ exports.register = async (req, res) => {
 // ============================================
 exports.login = async (req, res) => {
   try {
-    const { email, password } = req.body || {};
-
-    if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
-      return res.status(400).json({
-        success: false,
-        error: 'Please provide email and password'
-      });
-    }
-
-    // ✅ Check DB connection
+    // ✅ Check DB connection first
     if (!isConnected()) {
       console.log('⚠️ DB not connected, reconnecting...');
       await connectDB(3, 2000);
     }
 
+    const { email, password } = req.body;
+
     // Find user with password
-    const user = await User.findOne({ email: email.trim().toLowerCase() }).select('+password');
+    const user = await User.findOne({ email: email.toLowerCase() }).select('+password');
     
     if (!user) {
       return res.status(401).json({
@@ -213,16 +191,9 @@ exports.forgotPassword = async (req, res) => {
       await connectDB(3, 2000);
     }
 
-    const { email } = req.body || {};
+    const { email } = req.body;
 
-    if (typeof email !== 'string' || !email.trim()) {
-      return res.status(400).json({
-        success: false,
-        error: 'Please provide your email address'
-      });
-    }
-
-    const user = await User.findOne({ email: email.trim().toLowerCase() });
+    const user = await User.findOne({ email: email.toLowerCase() });
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -377,33 +348,13 @@ exports.updateProfile = async (req, res) => {
       await connectDB(3, 2000);
     }
 
-    const { name, healthConditions, customConditions } = req.body || {};
+    const { name, healthConditions, customConditions } = req.body;
     
     const user = await User.findById(req.user.id);
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        error: 'User not found'
-      });
-    }
     
-    if (typeof name === 'string' && name.trim()) {
-      user.name = name.trim().slice(0, 80);
-    }
-    if (Array.isArray(healthConditions)) {
-      user.healthConditions = healthConditions
-        .filter(c => typeof c === 'string')
-        .map(c => c.trim().slice(0, 60))
-        .filter(Boolean)
-        .slice(0, 30);
-    }
-    if (Array.isArray(customConditions)) {
-      user.customConditions = customConditions
-        .filter(c => typeof c === 'string')
-        .map(c => c.trim().slice(0, 60))
-        .filter(Boolean)
-        .slice(0, 20);
-    }
+    if (name) user.name = name;
+    if (healthConditions) user.healthConditions = healthConditions;
+    if (customConditions) user.customConditions = customConditions;
     
     await user.save();
 

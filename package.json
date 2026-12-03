@@ -6,8 +6,6 @@
   "scripts": {
     "start": "node backend/server.js",
     "dev": "nodemon backend/server.js",
-    "test": "node backend/tests/runTests.js",
-    "test:live": "node backend/tests/runTests.js --live",
     "vercel-build": "npm install"
   },
   "keywords": ["nutrition", "ai", "food", "scanner"],

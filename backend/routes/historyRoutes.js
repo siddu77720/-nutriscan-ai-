@@ -73,17 +73,4 @@ router.get('/:userId', protect, async (req, res) => {
   }
 });
 
-// ============================================
-// Clear logged-in user scan history
-// ============================================
-router.delete('/', protect, async (req, res) => {
-  try {
-    await History.deleteMany({ user: req.user.id });
-    res.json({ success: true, message: 'History cleared' });
-  } catch (error) {
-    console.error('Error clearing history:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
 module.exports = router;

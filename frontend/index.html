@@ -816,18 +816,17 @@
 
                 if (recentSection && recentWrap) {
                     const recent = history.slice(0, 3);
-                    const esc = (s) => (typeof escapeHtml === 'function' ? escapeHtml(s) : String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
                     recentWrap.innerHTML = recent.map(item => {
                         let scoreClass = 'moderate';
-                        if (item.score >= 7) scoreClass = 'healthy';
-                        else if (item.score < 4) scoreClass = 'unhealthy';
+                        if (item.score >= 8) scoreClass = 'healthy';
+                        else if (item.score <= 4) scoreClass = 'unhealthy';
                         const date = new Date(item.timestamp);
                         const dateStr = isNaN(date.getTime()) ? '' : date.toLocaleDateString();
-                        return `<div class="home-recent-item" onclick="viewHistoryItem('${esc(item.id)}')">
-                            <div class="home-recent-score ${scoreClass}">${esc(item.score)}/10</div>
+                        return `<div class="home-recent-item" onclick="viewHistoryItem('${item.id}')">
+                            <div class="home-recent-score ${scoreClass}">${item.score}/10</div>
                             <div class="home-recent-body">
-                                <div class="r-rating">${esc(item.rating || 'Scan result')}</div>
-                                <div class="r-date">${esc(dateStr)}</div>
+                                <div class="r-rating">${item.rating || 'Scan result'}</div>
+                                <div class="r-date">${dateStr}</div>
                             </div>
                         </div>`;
                     }).join('');

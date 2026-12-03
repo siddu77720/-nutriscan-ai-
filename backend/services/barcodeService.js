@@ -125,21 +125,6 @@ class BarcodeService {
   }
 
   /**
-   * Decode common HTML entities in Open Food Facts ingredient strings
-   */
-  decodeHtmlEntities(text) {
-    if (!text || typeof text !== 'string') return '';
-    return text
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
-  /**
    * Normalize Open Food Facts nutriments with strict unit conversion and reference basis tracking.
    * Never guesses ambiguous energy units, never substitutes total fat for saturated fat,
    * and converts sodium grams to mg (or explicitly derives from salt / 2.5 when sodium is missing).
@@ -280,18 +265,7 @@ class BarcodeService {
     const carbohydrates = this.roundNumber(getField('carbohydrates'), 2);
     const salt = this.roundNumber(saltG, 3);
 
-    const fieldSources = {
-      calories: calories === null ? 'unavailable' : (caloriesSource && caloriesSource.includes('converted') ? 'converted_from_kj' : 'direct'),
-      sugar: sugar === null ? 'unavailable' : 'direct',
-      sodium: sodium === null ? 'unavailable' : (sodiumDerived ? 'derived_from_salt' : 'direct'),
-      fat: fat === null ? 'unavailable' : 'direct',
-      saturatedFat: saturatedFat === null ? 'unavailable' : 'direct',
-      protein: protein === null ? 'unavailable' : 'direct',
-      fiber: fiber === null ? 'unavailable' : 'direct',
-      carbohydrates: carbohydrates === null ? 'unavailable' : 'direct'
-    };
-
-    const nutritionObj = {
+    return {
       calories,
       caloriesSource,
       sugar,
@@ -305,79 +279,7 @@ class BarcodeService {
       carbohydrates,
       basis,
       basisLabel,
-      servingSize,
-      fieldSources
-    };
-
-    return nutritionObj;
-  }
-
-  /**
-   * Assess upstream Open Food Facts data quality without modifying or fabricating values.
-   * Flags suspicious energy entries (e.g. Parle-G 3.4 kcal vs macro estimate), kJ/kcal mismatches,
-   * and incomplete critical nutrition fields.
-   */
-  assessDataQuality(product, nutrition) {
-    const nutriments = product?.nutriments || {};
-    const suspiciousFlags = [];
-    const criticalFields = ['calories', 'sugar', 'sodium', 'fat', 'saturatedFat'];
-    const incompleteFields = criticalFields.filter(
-      k => typeof nutrition[k] !== 'number' || !Number.isFinite(nutrition[k])
-    );
-
-    // 1. Cross-check reported kcal against Atwater macro estimate (4*carbs + 4*protein + 9*fat)
-    if (
-      typeof nutrition.calories === 'number' &&
-      typeof nutrition.carbohydrates === 'number' &&
-      typeof nutrition.protein === 'number' &&
-      typeof nutrition.fat === 'number'
-    ) {
-      const estimatedKcal = Math.round(
-        (4 * nutrition.carbohydrates + 4 * nutrition.protein + 9 * nutrition.fat) * 10
-      ) / 10;
-      if (estimatedKcal > 50 && Math.abs(nutrition.calories - estimatedKcal) > Math.max(100, estimatedKcal * 0.5)) {
-        suspiciousFlags.push({
-          field: 'calories',
-          code: 'suspicious_energy_macro_mismatch',
-          reported: nutrition.calories,
-          expectedFromMacros: estimatedKcal,
-          message: `Reported energy (${nutrition.calories} kcal) differs sharply from macro-derived estimate (~${estimatedKcal} kcal); upstream Open Food Facts entry may contain a unit or typing error.`
-        });
-      }
-    }
-
-    // 2. Cross-check energy-kcal_100g vs energy-kj_100g / 4.184 when both exist
-    const rawKcal = this.toFiniteNumber(nutriments['energy-kcal_100g']);
-    const rawKj = this.toFiniteNumber(nutriments['energy-kj_100g']);
-    if (rawKcal !== null && rawKj !== null && rawKj > 0) {
-      const convertedFromKj = Math.round((rawKj / 4.184) * 10) / 10;
-      if (Math.abs(rawKcal - convertedFromKj) > Math.max(30, convertedFromKj * 0.25)) {
-        suspiciousFlags.push({
-          field: 'calories',
-          code: 'upstream_kcal_kj_mismatch',
-          reportedKcal: rawKcal,
-          convertedFromKj,
-          message: `Upstream energy-kcal_100g (${rawKcal} kcal) does not match energy-kj_100g (${rawKj} kJ ≈ ${convertedFromKj} kcal).`
-        });
-      }
-    }
-
-    return {
-      hasSuspiciousValues: suspiciousFlags.length > 0,
-      suspiciousFlags,
-      isIncomplete: incompleteFields.length > 0,
-      incompleteFields,
-      rawAudit: {
-        nutrition_data_per: product?.nutrition_data_per || null,
-        serving_size: product?.serving_size || null,
-        'energy-kcal_100g': rawKcal,
-        'energy-kj_100g': rawKj,
-        sodium_100g: this.toFiniteNumber(nutriments.sodium_100g),
-        salt_100g: this.toFiniteNumber(nutriments.salt_100g),
-        fat_100g: this.toFiniteNumber(nutriments.fat_100g),
-        'saturated-fat_100g': this.toFiniteNumber(nutriments['saturated-fat_100g']),
-        sugars_100g: this.toFiniteNumber(nutriments.sugars_100g)
-      }
+      servingSize
     };
   }
 
@@ -386,24 +288,26 @@ class BarcodeService {
    * Check if ingredients are available
    */
   formatProductData(product, barcode) {
-    // Extract and clean ingredients
+    // Extract ingredients
     let ingredients = product.ingredients_text || 
                      product.ingredients_text_en || 
                      product.ingredients || 
                      '';
 
-    ingredients = this.decodeHtmlEntities(ingredients);
+    // Clean ingredients
+    ingredients = ingredients
+      .replace(/\s+/g, ' ')
+      .trim();
 
-    // Extract normalized nutrition data + audit data quality
+    // Extract normalized nutrition data
     const nutrition = this.extractNutrition(product);
-    const dataQuality = this.assessDataQuality(product, nutrition);
 
     // CHECK: Are ingredients available?
     const hasIngredients = ingredients && ingredients.length > 5;
     
     console.log(`📊 Ingredients available: ${hasIngredients ? '✅ YES' : '❌ NO'} (${ingredients.length} chars)`);
 
-    // If NO ingredients, preserve available valid nutrition & data-quality flags
+    // If NO ingredients, return special response
     if (!hasIngredients) {
       console.log(`⚠️ No ingredients found for: ${barcode}`);
       
@@ -422,7 +326,6 @@ class BarcodeService {
                '',
         ingredients: '',
         nutrition: nutrition,
-        dataQuality: dataQuality,
         summary: `${product.product_name || 'Product'} by ${product.brands || 'Unknown Brand'}`,
         categories: product.categories || '',
         labels: product.labels || '',
@@ -436,7 +339,7 @@ class BarcodeService {
       };
     }
 
-    // Return full product with normalized ingredients, nutrition, and dataQuality
+    // Return full product with normalized ingredients and nutrition
     return {
       success: true,
       hasIngredients: true,
@@ -452,7 +355,6 @@ class BarcodeService {
              '',
       ingredients: ingredients,
       nutrition: nutrition,
-      dataQuality: dataQuality,
       summary: this.generateSummary(product),
       categories: product.categories || '',
       labels: product.labels || '',
@@ -556,7 +458,7 @@ class BarcodeService {
     if (nutrition.protein !== null && nutrition.protein > 10) score += 1.5;
     if (nutrition.fiber !== null && nutrition.fiber > 5) score += 1;
 
-    return Math.max(1, Math.min(10, Math.round(score * 10) / 10));
+    return Math.max(0, Math.min(10, Math.round(score * 10) / 10));
   }
 
   /**
