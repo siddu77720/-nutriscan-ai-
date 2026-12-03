@@ -49,10 +49,11 @@ const callWithRetry = async (fn, retries = 2, initialDelay = 1000) => {
     } catch (error) {
       lastError = error;
       const isRateLimit = error.status === 429 || error.message?.includes('rate_limit');
+      const isTransientJsonValidate = error.status === 400 && error.message?.includes('json_validate_failed');
 
-      if (isRateLimit && i < retries - 1) {
-        const waitTime = initialDelay * Math.pow(2, i);
-        console.log(`⚠️ Rate limit. Retry in ${waitTime / 1000}s...`);
+      if ((isRateLimit || isTransientJsonValidate) && i < retries - 1) {
+        const waitTime = isRateLimit ? initialDelay * Math.pow(2, i) : 400;
+        console.log(`⚠️ ${isRateLimit ? 'Rate limit' : 'Transient JSON generation cutoff'}. Retry in ${waitTime / 1000}s...`);
         await delay(waitTime);
         continue;
       }
@@ -329,7 +330,7 @@ const COMPARATIVE_CLAIM_PATTERNS = [
   { key: 'fiber', regex: /\b(more|higher)(?:\s+in)?\s+fib(?:er|re)\b/i, comparator: 'higher' }
 ];
 
-const GENERAL_UNVERIFIED_PATTERN = /\b(healthier(?:\s+(?:than|option|choice|alternative|swap|pick))?|better\s+for\s+you(?:\s+than)?|better\s+choice|much\s+healthier|no\s+palm\s+oil|\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher)(?:\s+(?:in|of))?\s+(?:sugar|sugars|sodium|salt|fat|saturated fat|sat fat|calories|protein|fiber|fibre))\b/i;
+const GENERAL_UNVERIFIED_PATTERN = /\b(healthier(?:\s+(?:than|option|choice|alternative|swap|pick))?|better\s+for\s+you(?:\s+than)?|better\s+choice|much\s+healthier|no\s+(?:added\s+)?palm\s+oil|avoids?\s+palm\s+oil|without\s+palm\s+oil|\d+(?:\.\d+)?%\s*(?:less|lower|fewer|reduced|more|higher)(?:\s+(?:in|of))?\s+(?:sugar|sugars|sodium|salt|fat|saturated fat|sat fat|calories|protein|fiber|fibre))\b/i;
 
 const GENERAL_ALT_FALLBACK = 'General suggestion (nutritional comparison not verified); check the package nutrition label before choosing.';
 
@@ -357,22 +358,44 @@ const extractServingAmount = (servingSize) => {
 
 const detectAlternativeCategory = (text) => {
   const t = (text || '').toLowerCase();
-  if (/\b(toned milk|skim milk|double-toned|dairy milk|cow milk|almond milk|oat milk|soy milk)\b/.test(t)) return 'milk';
-  if (/\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|sparkling water|coconut water|juice|beverage)\b/.test(t)) return 'beverage';
-  if (/\b(noodle|noodles|maggi|pasta|vermicelli)\b/.test(t)) return 'noodles';
-  if (/\b(biscuit|biscuits|cookie|cookies|oreo|parle|marie|digestive|cracker)\b/.test(t)) return 'biscuits';
-  if (/\b(corn flakes|cornflakes|muesli|rolled oats|breakfast cereal|granola|cereal)\b/.test(t)) return 'cereal';
-  if (/\b(chip|chips|crisp|crisps|lays|lay's|bhujia|namkeen|makhana|roasted chickpeas|popcorn)\b/.test(t)) return 'snacks';
-  if (/\b(bread|bun|pav|toast)\b/.test(t)) return 'bread';
-  if (/\b(chocolate|dark chocolate)\b/.test(t)) return 'chocolate';
+  if (/\b(toned milk|skim milk|skimmed milk|double-toned|double toned|dairy milk|cow milk|almond milk|oat milk|soy milk|slim 'n' trim|mother dairy)\b/.test(t)) return 'milk';
+  if (/\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|sparkling water|coconut water|paper boat|perrier|juice|raw pressery|b natural|beverage)\b/.test(t)) return 'beverage';
+  if (/\b(noodle|noodles|maggi|pasta|vermicelli|patanjali atta|yippee|slurrp farm)\b/.test(t)) return 'noodles';
+  if (/\b(biscuit|biscuits|cookie|cookies|oreo|parle|marie|digestive|nutrichoice|mcvitie|cracker)\b/.test(t)) return 'biscuits';
+  if (/\b(corn flakes|cornflakes|muesli|rolled oats|white oats|quaker|bagrry|saffola|breakfast cereal|granola|cereal)\b/.test(t)) return 'cereal';
+  if (/\b(chip|chips|crisp|crisps|lays|lay's|bhujia|namkeen|makhana|farmley|too yumm|kettle studio|roasted chickpeas|popcorn)\b/.test(t)) return 'snacks';
+  if (/\b(bread|bun|pav|toast|harvest gold)\b/.test(t)) return 'bread';
+  if (/\b(chocolate|dark chocolate|lindt|amul dark)\b/.test(t)) return 'chocolate';
   return null;
 };
+
+const isGenericPlaceholderName = (name) => {
+  const t = (name || '').trim().toLowerCase();
+  if (!t || t.length < 3) return true;
+  return /^(?:other\s+brand|another\s+(?:brand|plain|chip|biscuit|noodle|product|option)|generic\s+|unbranded\s+|brand\s+[a-z0-9]\b|product\s+[a-z0-9]\b|placeholder)/i.test(t) ||
+    /\b(?:brand\s*x|brand\s*y|other\s+brand|store\s+brand|any\s+local\s+brand)\b/i.test(t);
+};
+
+const capitalizeSentence = (text) => {
+  if (!text || typeof text !== 'string') return '';
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const letters = trimmed.replace(/[^a-zA-Z]/g, '');
+  const upperCount = (trimmed.match(/[A-Z]/g) || []).length;
+  const normalized = letters.length > 8 && upperCount / letters.length > 0.7
+    ? trimmed.toLowerCase()
+    : trimmed;
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+};
+
+const buildProductRedirectLink = (productName) =>
+  `https://www.amazon.in/s?k=${encodeURIComponent(productName).replace(/%20/g, '+')}`;
 
 const validateAlternativeEntry = (item, scannedNutrition = null, productContextText = '') => {
   if (!item || typeof item !== 'object') return null;
   const cleanText = (s) => (typeof s === 'string' ? s.replace(/\*\*/g, '').trim() : '');
   const rawName = cleanText(item.name);
-  if (!rawName || rawName.length < 3) return null;
+  if (!rawName || rawName.length < 3 || isGenericPlaceholderName(rawName)) return null;
 
   // Reject cross-category recommendations across distinct categories (noodles, biscuits, beverages, snacks, milk, cereal)
   const scannedCategory = detectAlternativeCategory(productContextText);
@@ -410,25 +433,26 @@ const validateAlternativeEntry = (item, scannedNutrition = null, productContextT
   );
 
   const combinedText = [...new Set(allAltProseFields)].join(' ').trim();
+  const normalizedAltText = combinedText.replace(/[\u2010-\u2015\u2212-]/g, ' ');
   const standaloneNumErr = validateNumericClaims(combinedText, hasVerifiedAltNutrition ? altNutrition : null);
   const hasAnyStandaloneNumberClaim = Boolean(validateNumericClaims(combinedText, null));
 
   const pctRegex = /(\d+(?:\.\d+)?)%\s*(less|lower|fewer|reduced|more|higher)(?:\s+(?:in|of))?\s+(sugar|sugars|sodium|salt|fat|saturated fat|sat fat|calories|protein|fiber|fibre)/gi;
   const pctMatches = [];
   let pm;
-  while ((pm = pctRegex.exec(combinedText)) !== null) {
+  while ((pm = pctRegex.exec(normalizedAltText)) !== null) {
     pctMatches.push(pm);
   }
 
-  const matchedComparatives = COMPARATIVE_CLAIM_PATTERNS.filter(p => p.regex.test(combinedText));
-  const hasHealthClaim = GENERAL_UNVERIFIED_PATTERN.test(combinedText);
+  const matchedComparatives = COMPARATIVE_CLAIM_PATTERNS.filter(p => p.regex.test(normalizedAltText));
+  const hasHealthClaim = GENERAL_UNVERIFIED_PATTERN.test(normalizedAltText);
   const hasAnyClaim = hasAnyStandaloneNumberClaim || matchedComparatives.length > 0 || pctMatches.length > 0 || hasHealthClaim;
 
   if (!hasAnyClaim && rawReason) {
     return {
       name: rawName,
-      description: rawReason,
-      link: `https://www.amazon.in/s?k=${encodeURIComponent(rawName)}`,
+      description: capitalizeSentence(rawReason),
+      link: buildProductRedirectLink(rawName),
       isGeneralSuggestion: true,
       comparisonVerified: false
     };
@@ -488,12 +512,12 @@ const validateAlternativeEntry = (item, scannedNutrition = null, productContextT
       }
     }
 
-    const unsupportedHealthHype = /\b(healthier(?:\s+(?:than|option|choice|alternative|swap|pick))?|better\s+for\s+you(?:\s+than)?|better\s+choice|much\s+healthier|no\s+palm\s+oil)\b/i.test(combinedText) && !(sameBasis && needsComparison && allVerified);
+    const unsupportedHealthHype = /\b(healthier(?:\s+(?:than|option|choice|alternative|swap|pick))?|better\s+for\s+you(?:\s+than)?|better\s+choice|much\s+healthier|no\s+(?:added\s+)?palm\s+oil|avoids?\s+palm\s+oil|without\s+palm\s+oil)\b/i.test(normalizedAltText) && !(sameBasis && needsComparison && allVerified);
     if (allVerified && !unsupportedHealthHype && rawReason) {
       return {
         name: rawName,
-        description: rawReason,
-        link: `https://www.amazon.in/s?k=${encodeURIComponent(rawName)}`,
+        description: capitalizeSentence(rawReason),
+        link: buildProductRedirectLink(rawName),
         isGeneralSuggestion: false,
         comparisonVerified: Boolean(sameBasis && needsComparison)
       };
@@ -502,12 +526,12 @@ const validateAlternativeEntry = (item, scannedNutrition = null, productContextT
 
   // Fallback for unverified claims: strip unsupported numeric/comparative statements from both name and description
   const safeName = stripUnsupportedClaimsFromName(rawName);
-  if (!safeName || safeName.length < 3) return null;
+  if (!safeName || safeName.length < 3 || isGenericPlaceholderName(safeName)) return null;
 
   return {
     name: safeName,
     description: GENERAL_ALT_FALLBACK,
-    link: `https://www.amazon.in/s?k=${encodeURIComponent(safeName)}`,
+    link: buildProductRedirectLink(safeName),
     isGeneralSuggestion: true,
     comparisonVerified: false
   };
@@ -682,7 +706,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult, productInfo =
       '3. When stating any nutrient number, match the exact verified number and its exact reference basis (per 100 g, per 100 ml, or per serving).',
       '4. Never mention palm oil, preservatives, artificial colours, trans fat, refined flour, or added sugar unless supported by ingredientsText or ingredientPresenceFlags. Never infer ingredients from product name or category.',
       '5. Never recalculate or state a different score than deterministicScore.',
-      '6. For alternatives: suggest up to 2 general options from the EXACT SAME food category (or [] if already high-scoring or category is unclear). Do NOT claim an alternative has lower sugar, lower sodium, less fat, higher protein, or % reduction unless verified comparison data is supplied; frame them as general suggestions to compare labels.',
+      '6. For alternatives: suggest up to 2 real branded Indian products from the same category (preferring oven-baked or whole-grain style options such as "Too Yumm! Baked Multigrain Chips", "Britannia NutriChoice Digestive Biscuits", "Patanjali Atta Noodles Classic", "Quaker Rolled Oats", "Paper Boat Coconut Water") — or [] if deterministicScore >= 7.5. Avoid vague placeholders ("Other brand...", "Brand X", "Baked potato chips"). Write each "reason" in normal sentence case as a general label-comparison suggestion without unverified numbers, % reductions, or lower sugar/sodium/fat claims.',
       '7. Return strictly a single JSON object with keys: "summary" (string), "harmfulDetails" (string[]), "goodDetails" (string[]), "alternatives" (array of {"name", "reason"}).'
     ].join('\n');
 
@@ -702,17 +726,28 @@ const getGroqExplanation = async (ingredientsText, analysisResult, productInfo =
             model,
             response_format: { type: 'json_object' },
             temperature: 0.3,
-            max_tokens: 1500
+            max_tokens: 2500
           });
         }, 2, 1000);
 
         const rawContent = completion?.choices?.[0]?.message?.content;
         const validated = parseAndValidateAiResponse(rawContent, ingredientsText, analysisResult, productInfo);
 
+        const enrichAlternativesIfNeeded = (data) => {
+          if (data.alternatives.length === 0 && analysisResult.score < 7.5 && options.fillCategoryFallback !== false) {
+            const altContext = `${formatProductLabel(productInfo)} ${productInfo.categories || ''} ${ingredientsText || ''}`;
+            const categoryAlts = getAlternativeFromProductType(altContext, analysisResult.harmfulIngredients || [], analysisResult.score);
+            if (categoryAlts.length > 0) {
+              return { ...data, alternatives: categoryAlts };
+            }
+          }
+          return data;
+        };
+
         if (validated.valid) {
           console.log(`✅ Success with model: ${model}`);
           return {
-            ...validated.data,
+            ...enrichAlternativesIfNeeded(validated.data),
             modelUsed: model
           };
         }
@@ -734,7 +769,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult, productInfo =
               model,
               response_format: { type: 'json_object' },
               temperature: 0.2,
-              max_tokens: 1500
+              max_tokens: 2500
             });
           }, 1, 1000);
 
@@ -743,7 +778,7 @@ const getGroqExplanation = async (ingredientsText, analysisResult, productInfo =
           if (retryValidated.valid) {
             console.log(`✅ Corrective retry succeeded with model: ${model}`);
             return {
-              ...retryValidated.data,
+              ...enrichAlternativesIfNeeded(retryValidated.data),
               modelUsed: model
             };
           }
@@ -785,14 +820,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // CARBONATED SOFT DRINKS / COLA / SODA
   if (/\b(coca-cola|coke|pepsi|cola|soda|carbonated water|soft drink|sprite|fanta|thums up)\b/.test(text)) {
     alternatives.push({
-      name: 'Unsweetened Sparkling Water',
-      description: 'General beverage suggestion; check the nutrition label to compare sugar and ingredients.',
-      link: 'https://www.amazon.in/s?k=Unsweetened+Sparkling+Water'
+      name: 'Paper Boat Coconut Water',
+      description: 'Specific beverage suggestion in the same category; check the nutrition label to compare ingredients and sugar content.',
+      link: buildProductRedirectLink('Paper Boat Coconut Water'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     alternatives.push({
-      name: 'Plain Tender Coconut Water',
-      description: 'General beverage suggestion; check the label to confirm ingredients and sugar content.',
-      link: 'https://www.amazon.in/s?k=Tender+Coconut+Water'
+      name: 'Perrier Sparkling Natural Mineral Water',
+      description: 'Specific beverage suggestion in the same category; review the package label to confirm ingredients and sugar content.',
+      link: buildProductRedirectLink('Perrier Sparkling Natural Mineral Water'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -800,9 +839,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // MILK / DAIRY BEVERAGES
   if (/\b(toned milk|skim milk|dairy milk|pasteurised.*milk|homogenised.*milk|amul taaza)\b/.test(text)) {
     alternatives.push({
-      name: 'Double-Toned or Skim Milk',
-      description: 'General dairy-category suggestion; compare total fat and saturated fat per 100 ml on the pack.',
-      link: 'https://www.amazon.in/s?k=Double+Toned+Milk'
+      name: "Amul Slim 'n' Trim Skimmed Milk",
+      description: 'Specific dairy-category suggestion; compare total fat and saturated fat per 100 ml on the pack.',
+      link: buildProductRedirectLink("Amul Slim 'n' Trim Skimmed Milk"),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
+    });
+    alternatives.push({
+      name: 'Mother Dairy Double Toned Milk',
+      description: 'Specific dairy-category suggestion; compare total fat and saturated fat per 100 ml on the pack.',
+      link: buildProductRedirectLink('Mother Dairy Double Toned Milk'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -810,29 +858,37 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // BISCUIT / COOKIE
   if (/\b(biscuit|cookie|oreo|parle|marie|digestive|glucose|good day|nutrichoice)\b/.test(text)) {
     alternatives.push({
-      name: 'Whole-Wheat Digestive Biscuits',
-      description: 'General biscuit-category suggestion; check the label to compare whole-grain content, sugar, and oil type.',
-      link: 'https://www.amazon.in/s?k=Whole+Wheat+Digestive+Biscuits'
+      name: 'Britannia NutriChoice Digestive Biscuits',
+      description: 'Specific biscuit-category suggestion; check the label to compare whole-grain content, sugar, and oil type.',
+      link: buildProductRedirectLink('Britannia NutriChoice Digestive Biscuits'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     alternatives.push({
-      name: 'Oats & Multigrain Biscuits',
-      description: 'General biscuit-category suggestion; compare fiber, sugar, and saturated fat per 100 g on the pack.',
-      link: 'https://www.amazon.in/s?k=Oats+Multigrain+Biscuits'
+      name: "McVitie's Digestive High Fibre Wholewheat Biscuits",
+      description: 'Specific biscuit-category suggestion; compare fiber, sugar, and saturated fat per 100 g on the pack.',
+      link: buildProductRedirectLink("McVitie's Digestive High Fibre Wholewheat Biscuits"),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
 
   // CHIPS / NAMKEEN / BHUJIA
-  if (/\b(chip|crisp|lays|lay's|bhujia|namkeen|besan|moth dal|potato flakes)\b/.test(text)) {
+  if (/\b(chip|crisp|lays|lay's|bhujia|namkeen|besan|moth dal|potato flakes|potato)\b/.test(text)) {
     alternatives.push({
-      name: 'Baked Whole-Grain Chips',
-      description: 'General snack-category suggestion; compare total fat, saturated fat, and sodium per 100 g on the label.',
-      link: 'https://www.amazon.in/s?k=Baked+Multigrain+Chips'
+      name: 'Too Yumm! Baked Multigrain Chips',
+      description: 'Specific baked snack option; compare total fat, saturated fat, and sodium per 100 g on the package label.',
+      link: buildProductRedirectLink('Too Yumm! Baked Multigrain Chips'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     alternatives.push({
-      name: 'Plain Roasted Chickpeas (Chana)',
-      description: 'General savoury snack suggestion; check the nutrition panel for added salt and oil content.',
-      link: 'https://www.amazon.in/s?k=Roasted+Chana'
+      name: 'Farmley Roasted Makhana',
+      description: 'Specific savoury snack option; check the nutrition panel for added salt and oil content.',
+      link: buildProductRedirectLink('Farmley Roasted Makhana'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -840,9 +896,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // CHOCOLATE
   if (/\b(chocolate|cocoa|cacao)\b/.test(text)) {
     alternatives.push({
-      name: 'Higher-Cocoa Dark Chocolate',
-      description: 'General chocolate suggestion; check the nutrition panel to compare sugar and saturated fat per 100 g.',
-      link: 'https://www.amazon.in/s?k=Dark+Chocolate'
+      name: 'Amul Dark Chocolate',
+      description: 'Specific chocolate suggestion; check the nutrition panel to compare sugar and saturated fat per 100 g.',
+      link: buildProductRedirectLink('Amul Dark Chocolate'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
+    });
+    alternatives.push({
+      name: 'Lindt Excellence Dark Cocoa Chocolate',
+      description: 'Specific chocolate suggestion; compare cocoa solids, sugar, and saturated fat on the package label.',
+      link: buildProductRedirectLink('Lindt Excellence Dark Cocoa Chocolate'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -850,9 +915,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // BREAD
   if (/\b(bread|bun|pav|toast)\b/.test(text)) {
     alternatives.push({
-      name: '100% Whole-Wheat Bread',
-      description: 'General bread suggestion; check the ingredients list for whole-wheat flour and compare sodium per 100 g.',
-      link: 'https://www.amazon.in/s?k=100+Whole+Wheat+Bread'
+      name: 'Britannia 100% Whole Wheat Bread',
+      description: 'Specific bread suggestion; check the ingredients list for whole-wheat flour and compare sodium per 100 g.',
+      link: buildProductRedirectLink('Britannia 100% Whole Wheat Bread'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
+    });
+    alternatives.push({
+      name: 'Harvest Gold 100% Atta Whole Wheat Bread',
+      description: 'Specific bread suggestion; check flour composition and sodium per 100 g on the label.',
+      link: buildProductRedirectLink('Harvest Gold 100% Atta Whole Wheat Bread'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -860,14 +934,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // NOODLES / PASTA
   if (/\b(noodle|noodles|maggi|pasta)\b/.test(text)) {
     alternatives.push({
-      name: 'Whole-Wheat Atta Noodles',
-      description: 'General noodle suggestion; compare sodium, oil type, and saturated fat per 100 g on the label.',
-      link: 'https://www.amazon.in/s?k=Whole+Wheat+Atta+Noodles'
+      name: 'Patanjali Atta Noodles Classic',
+      description: 'Specific noodle suggestion; compare sodium, oil type, and saturated fat per 100 g on the label.',
+      link: buildProductRedirectLink('Patanjali Atta Noodles Classic'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     alternatives.push({
-      name: 'Millet or Oats Noodles',
-      description: 'General noodle suggestion; check labels to compare grain ingredients and seasoning sodium.',
-      link: 'https://www.amazon.in/s?k=Millet+Noodles'
+      name: 'Slurrp Farm Millet Noodles',
+      description: 'Specific noodle suggestion; check labels to compare grain ingredients and seasoning sodium.',
+      link: buildProductRedirectLink('Slurrp Farm Millet Noodles'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -875,14 +953,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // BREAKFAST CEREAL / CORN FLAKES / OATS
   if (/\b(corn flakes|cornflakes|corn grits|cereal|oat|oats|muesli)\b/.test(text)) {
     alternatives.push({
-      name: 'Plain Rolled Oats',
-      description: 'General breakfast-cereal suggestion; check the label to confirm single-grain ingredients and nutrient values.',
-      link: 'https://www.amazon.in/s?k=Plain+Rolled+Oats'
+      name: 'Quaker Rolled Oats',
+      description: 'Specific breakfast-cereal suggestion; check the label to confirm single-grain ingredients and nutrient values.',
+      link: buildProductRedirectLink('Quaker Rolled Oats'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     alternatives.push({
-      name: 'Unsweetened Muesli',
-      description: 'General breakfast-cereal suggestion; compare added sugars and fiber per 100 g on the pack.',
-      link: 'https://www.amazon.in/s?k=Unsweetened+Muesli'
+      name: "Bagrry's White Oats",
+      description: 'Specific breakfast-cereal suggestion; compare added sugars and fiber per 100 g on the pack.',
+      link: buildProductRedirectLink("Bagrry's White Oats"),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }
@@ -890,9 +972,18 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // JUICE
   if (/\b(juice)\b/.test(text)) {
     alternatives.push({
-      name: '100% Fruit Juice (Check Label for Added Sugar)',
-      description: 'General juice suggestion; check the ingredients list and sugars per 100 ml on the pack.',
-      link: 'https://www.amazon.in/s?k=100+Percent+Fruit+Juice'
+      name: 'Raw Pressery Valencia Orange Juice',
+      description: 'Specific juice suggestion; check the ingredients list and sugars per 100 ml on the pack.',
+      link: buildProductRedirectLink('Raw Pressery Valencia Orange Juice'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
+    });
+    alternatives.push({
+      name: 'B Natural Mixed Fruit Juice',
+      description: 'Specific juice suggestion; compare fruit content and added sugars per 100 ml on the label.',
+      link: buildProductRedirectLink('B Natural Mixed Fruit Juice'),
+      isGeneralSuggestion: true,
+      comparisonVerified: false
     });
     return alternatives;
   }

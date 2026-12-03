@@ -1028,6 +1028,20 @@ async function main() {
       assert.ok(out, `Non-nutrition numbers should be preserved for ${tc.name}`);
       assert.strictEqual(out.name, tc.name, `Product name number was wrongly stripped: ${out.name}`);
     }
+
+    // Case 16: Reject vague placeholder names ("Other brand...") & preserve specific branded alternatives + links
+    assert.strictEqual(
+      groqService.validateAlternativeEntry({ name: 'Other brand plain potato chips', reason: 'Another plain chip product' }, null, 'potato chips'),
+      null
+    );
+    assert.strictEqual(
+      groqService.validateAlternativeEntry({ name: 'Brand X Digestive', reason: 'General biscuit option' }, null, 'oreo biscuit'),
+      null
+    );
+    const chipAlts = groqService.getAlternativeFromProductType("Lay's Classic Salted Potato, Edible Vegetable Oil", ['high sodium'], 4.2);
+    assert.strictEqual(chipAlts.length, 2);
+    assert.ok(!/other brand|another/i.test(chipAlts[0].name));
+    assert.ok(chipAlts[0].link.startsWith('https://www.amazon.in/s?k='));
   });
 
   // =========================================================================
