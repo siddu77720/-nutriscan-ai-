@@ -565,11 +565,71 @@ function removeCustomCondition(condition) {
 // IMAGE HANDLING
 // ============================================
 
+function compressImageForOcr(file, maxBytes = 880 * 1024, maxDim = 1600) {
+    return new Promise((resolve) => {
+        if (!file || typeof document === 'undefined') {
+            return resolve(file);
+        }
+
+        const reader = new FileReader();
+        reader.onerror = () => resolve(file);
+        reader.onload = (ev) => {
+            const img = new Image();
+            img.onerror = () => resolve(file);
+            img.onload = async () => {
+                const origW = img.naturalWidth || img.width;
+                const origH = img.naturalHeight || img.height;
+                const needsResize = Math.max(origW, origH) > maxDim;
+
+                if (!needsResize && file.size <= maxBytes && /^image\/(jpeg|png)$/i.test(file.type)) {
+                    return resolve(file);
+                }
+
+                const scale = needsResize ? maxDim / Math.max(origW, origH) : 1;
+                const targetW = Math.max(1, Math.round(origW * scale));
+                const targetH = Math.max(1, Math.round(origH * scale));
+
+                const canvas = document.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return resolve(file);
+
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, targetW, targetH);
+                ctx.drawImage(img, 0, 0, targetW, targetH);
+
+                const qualities = [0.88, 0.76, 0.64, 0.5];
+                let bestBlob = null;
+                for (const q of qualities) {
+                    const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', q));
+                    if (blob) {
+                        bestBlob = blob;
+                        if (blob.size <= maxBytes) break;
+                    }
+                }
+
+                if (bestBlob && (bestBlob.size < file.size || file.size > maxBytes)) {
+                    const baseName = (file.name || 'label').replace(/\.[^.]+$/, '');
+                    try {
+                        return resolve(new File([bestBlob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+                    } catch {
+                        return resolve(bestBlob);
+                    }
+                }
+                return resolve(file);
+            };
+            img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+    });
+}
+
 function handleImageUpload(file) {
     if (!file) return;
     
-    if (file.size > 5 * 1024 * 1024) {
-        showToast('Image size should be less than 5MB', 'error');
+    if (file.size > 15 * 1024 * 1024) {
+        showToast('Image size should be less than 15MB', 'error');
         return;
     }
     
@@ -608,11 +668,12 @@ async function analyzeImage() {
 
     showLoading();
 
-    const formData = new FormData();
-    formData.append('image', currentImageFile);
-    formData.append('healthConditions', JSON.stringify(currentUser?.healthConditions || []));
-
     try {
+        const uploadImage = await compressImageForOcr(currentImageFile);
+        const formData = new FormData();
+        formData.append('image', uploadImage, uploadImage.name || 'label.jpg');
+        formData.append('healthConditions', JSON.stringify(currentUser?.healthConditions || []));
+
         const response = await fetch(`${API_URL}/scan/analyze`, {
             method: 'POST',
             headers: {

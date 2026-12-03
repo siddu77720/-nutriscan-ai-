@@ -12,9 +12,9 @@ const barcodeService = require('../services/barcodeService');
 const storage = multer.memoryStorage();
 const upload = multer({ 
   storage: storage,
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowedTypes = /jpeg|jpg|png|gif|webp/;
+    const allowedTypes = /jpeg|jpg|png|gif|webp/i;
     if (allowedTypes.test(file.mimetype)) {
       cb(null, true);
     } else {
@@ -32,7 +32,7 @@ const handleUpload = (req, res, next) => {
       return res.status(400).json({
         success: false,
         error: err.code === 'LIMIT_FILE_SIZE'
-          ? 'Image size must be 5MB or less'
+          ? 'Image size must be 10MB or less'
           : (err.message || 'Invalid image upload')
       });
     }

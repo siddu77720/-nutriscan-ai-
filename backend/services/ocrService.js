@@ -3,141 +3,132 @@ const axios = require('axios');
 const FormData = require('form-data');
 
 class OCRService {
+  async callOcrSpaceApi(imageBuffer, mimeType, options = {}) {
+    const ext = (mimeType && mimeType.split('/')[1]) || 'jpg';
+    const formData = new FormData();
+    formData.append('apikey', process.env.OCR_SPACE_API_KEY);
+    formData.append('file', imageBuffer, {
+      filename: `label.${ext}`,
+      contentType: mimeType || 'image/jpeg'
+    });
+    formData.append('language', 'eng');
+    formData.append('isOverlayRequired', 'false');
+    formData.append('scale', 'true');
+    formData.append('detectOrientation', 'true');
+    formData.append('OCREngine', String(options.engine || '2'));
+    if (options.isTable !== false) {
+      formData.append('isTable', 'true');
+    }
+
+    const response = await axios.post('https://api.ocr.space/parse/image', formData, {
+      headers: {
+        ...formData.getHeaders()
+      },
+      timeout: options.timeoutMs || 18000
+    });
+    return response.data;
+  }
+
   /**
    * Extract ingredients and nutrition text from an uploaded label image via OCR.space.
    * Preserves raw OCR text, never uses global O->0 / l->1 substitutions,
    * never fabricates nutrient values or confidence scores, and never substitutes barcode data.
    */
   async extractIngredientsFromImage(imageBuffer, mimeType = 'image/jpeg') {
+    const failResponse = (errorMsg) => ({
+      success: false,
+      error: errorMsg,
+      extractedText: '',
+      rawText: '',
+      ingredientsText: '',
+      extractedNutrition: null,
+      confidence: null,
+      confidenceSource: 'not_available',
+      source: 'ocr.space'
+    });
+
     try {
       console.log('🔄 Starting OCR with OCR.space API...');
 
       if (!imageBuffer || imageBuffer.length < 100) {
-        return {
-          success: false,
-          error: '❌ Image not clear or empty. Please upload a clearer image.',
-          extractedText: '',
-          rawText: '',
-          ingredientsText: '',
-          extractedNutrition: null,
-          confidence: null,
-          confidenceSource: 'not_available',
-          source: 'ocr.space'
-        };
+        return failResponse('❌ Image not clear or empty. Please upload a clearer image.');
+      }
+
+      if (imageBuffer.length > 1024 * 1024) {
+        return failResponse('❌ Image file exceeds the 1 MB OCR API limit. Please crop closer to the ingredients/nutrition label or use a smaller photo.');
       }
 
       if (!process.env.OCR_SPACE_API_KEY) {
         console.error('❌ OCR_SPACE_API_KEY not set in environment variables');
-        return {
-          success: false,
-          error: '❌ OCR service not configured. Please contact support.',
-          extractedText: '',
-          rawText: '',
-          ingredientsText: '',
-          extractedNutrition: null,
-          confidence: null,
-          confidenceSource: 'not_available',
-          source: 'ocr.space'
-        };
+        return failResponse('❌ OCR service not configured. Please contact support.');
       }
 
-      const ext = (mimeType && mimeType.split('/')[1]) || 'jpg';
-      const formData = new FormData();
-      formData.append('apikey', process.env.OCR_SPACE_API_KEY);
-      formData.append('file', imageBuffer, {
-        filename: `label.${ext}`,
-        contentType: mimeType || 'image/jpeg'
-      });
-      formData.append('language', 'eng');
-      formData.append('isOverlayRequired', 'false');
-      formData.append('isTable', 'true');
+      // Try Engine 2 first (stronger on food wrappers & angled text), then fall back to Engine 1 if needed
+      const attempts = [
+        { engine: '2', isTable: true, timeoutMs: 16000 },
+        { engine: '1', isTable: true, timeoutMs: 14000 }
+      ];
 
-      const response = await axios.post('https://api.ocr.space/parse/image', formData, {
-        headers: {
-          ...formData.getHeaders()
-        },
-        timeout: 25000
-      });
+      let lastProviderError = null;
 
-      const result = response.data;
+      for (const attempt of attempts) {
+        try {
+          const result = await this.callOcrSpaceApi(imageBuffer, mimeType, attempt);
 
-      if (result && result.IsErroredOnProcessing) {
-        const msg = Array.isArray(result.ErrorMessage)
-          ? result.ErrorMessage.join('; ')
-          : (result.ErrorMessage || 'OCR processing error');
-        console.error('❌ OCR.space processing error:', msg);
-        return {
-          success: false,
-          error: '❌ Could not process this image. Please upload a clearer photo of the ingredients label.',
-          extractedText: '',
-          rawText: '',
-          ingredientsText: '',
-          extractedNutrition: null,
-          confidence: null,
-          confidenceSource: 'not_available',
-          source: 'ocr.space'
-        };
-      }
+          if (result && result.IsErroredOnProcessing) {
+            const msg = Array.isArray(result.ErrorMessage)
+              ? result.ErrorMessage.join('; ')
+              : (result.ErrorMessage || 'OCR processing error');
+            console.error(`❌ OCR.space Engine ${attempt.engine} error:`, msg);
+            lastProviderError = msg;
+            if (/exceeds.*1024|file size/i.test(msg)) {
+              return failResponse('❌ Image file exceeds the 1 MB OCR limit. Please crop closer or choose a smaller image.');
+            }
+            continue;
+          }
 
-      if (result && result.OCRExitCode === 1 && Array.isArray(result.ParsedResults) && result.ParsedResults.length > 0) {
-        const parsed = result.ParsedResults[0];
-        const rawText = typeof parsed.ParsedText === 'string' ? parsed.ParsedText : '';
+          if (
+            result &&
+            (result.OCRExitCode === 1 || result.OCRExitCode === 2) &&
+            Array.isArray(result.ParsedResults) &&
+            result.ParsedResults.length > 0
+          ) {
+            const parsed = result.ParsedResults[0];
+            const rawText = typeof parsed.ParsedText === 'string' ? parsed.ParsedText : '';
+            const providerConfidence =
+              typeof parsed.MeanConfidence === 'number'
+                ? parsed.MeanConfidence
+                : (typeof parsed.Confidence === 'number' ? parsed.Confidence : null);
 
-        // Only report confidence if OCR.space actually returned a numeric confidence field
-        const providerConfidence =
-          typeof parsed.MeanConfidence === 'number'
-            ? parsed.MeanConfidence
-            : (typeof parsed.Confidence === 'number' ? parsed.Confidence : null);
+            console.log(`📝 Engine ${attempt.engine} raw OCR text length: ${rawText.length} chars (exit=${result.OCRExitCode})`);
 
-        console.log(`📝 Raw OCR text length: ${rawText.length} chars`);
-        console.log(`📊 Provider confidence: ${providerConfidence !== null ? `${providerConfidence}%` : 'not supplied by OCR.space'}`);
-
-        const processed = this.processOcrText(rawText, providerConfidence);
-        if (processed.success) {
-          return processed;
+            const processed = this.processOcrText(rawText, providerConfidence);
+            if (processed.success) {
+              return processed;
+            }
+          }
+        } catch (attemptErr) {
+          console.warn(`⚠️ OCR Engine ${attempt.engine} attempt failed:`, attemptErr.message);
+          if (attemptErr.response?.status === 403 || attemptErr.response?.status === 401) {
+            throw attemptErr;
+          }
+          lastProviderError = attemptErr.message;
         }
       }
 
-      console.log('❌ OCR failed - no valid ingredients detected');
-      return {
-        success: false,
-        error: '❌ Could not detect ingredients. Please upload a CLEAR image of the INGREDIENTS LIST. Make sure the text is readable and well-lit.',
-        extractedText: '',
-        rawText: '',
-        ingredientsText: '',
-        extractedNutrition: null,
-        confidence: null,
-        confidenceSource: 'not_available',
-        source: 'ocr.space'
-      };
+      console.log('❌ OCR failed - no valid ingredients or nutrition detected');
+      if (lastProviderError && /timeout/i.test(lastProviderError)) {
+        return failResponse('❌ OCR service timed out on this photo. Please crop closely around the nutrition & ingredients panel and try again.');
+      }
+      return failResponse('❌ Could not detect readable ingredients or nutrition facts. Please upload a CLEAR, well-lit, cropped photo of the INGREDIENTS & NUTRITION label.');
     } catch (error) {
       console.error('❌ OCR Error:', error.message);
 
       if (error.response?.status === 403 || error.response?.status === 401) {
-        return {
-          success: false,
-          error: '❌ Invalid OCR API key. Please check your configuration.',
-          extractedText: '',
-          rawText: '',
-          ingredientsText: '',
-          extractedNutrition: null,
-          confidence: null,
-          confidenceSource: 'not_available',
-          source: 'ocr.space'
-        };
+        return failResponse('❌ Invalid OCR API key. Please check your configuration.');
       }
 
-      return {
-        success: false,
-        error: '❌ OCR service error. Please try again with a clearer image.',
-        extractedText: '',
-        rawText: '',
-        ingredientsText: '',
-        extractedNutrition: null,
-        confidence: null,
-        confidenceSource: 'not_available',
-        source: 'ocr.space'
-      };
+      return failResponse('❌ OCR service error. Please try again with a clearer image.');
     }
   }
 
@@ -242,14 +233,16 @@ class OCRService {
     let cleaned = text
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
+      .replace(/[\u2022\u00B7\u25CF\u25AA|¦]/g, ', ')
       .replace(/[^\x20-\x7E\n]/g, ' ')
       .replace(/[ \t]+/g, ' ')
+      .replace(/\s*,\s*/g, ', ')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 
     // Contextual numeric correction ONLY before nutrition units when token is numeric-like
     cleaned = cleaned.replace(
-      /(^|[\s:(])([0-9OoIl]+(?:[.,][0-9OoIl]+)?)\s*(kcal|kj|mg|mcg|ug|g|ml|%)\b/gi,
+      /(^|[\s:(])([0-9OoIl]+(?:[.,][0-9OoIl]+)?)\s*(kcal|kj|mg|mcg|ug|gm|gms|g|ml|%)\b/gi,
       (full, prefix, numToken, unit) => {
         const hasDigitOrSingleAmbiguous = /\d/.test(numToken) || /^[OoIl]$/.test(numToken);
         if (!hasDigitOrSingleAmbiguous) return full;
@@ -279,16 +272,16 @@ class OCRService {
     const trimmed = line.trim();
     if (!trimmed) return true;
 
-    if (/^(?:nutrition(?:al)?\s*(?:information|facts|profile|panel|table)?|amount\s*per|serving\s*size|servings?\s*per|%\s*(?:daily\s*value|rda)|per\s*100\s*(?:g|ml)|per\s*serv(?:e|ing)|per\s*pack)/i.test(trimmed)) {
+    if (/^(?:nutrition(?:al)?\s*(?:information|facts|profile|panel|table|value)?|amount\s*per|serving\s*size|servings?\s*per|%\s*(?:daily\s*value|rda)|per\s*100\s*(?:gm|gms|grams?|g|ml)|per\s*serv(?:e|ing)|per\s*pack)/i.test(trimmed)) {
       return true;
     }
 
-    if (/^(?:energy|calories|total\s*fat|saturated\s*fat(?:ty\s*acids)?|saturates|trans\s*fat|monounsaturated|polyunsaturated|cholesterol|sodium|salt|total\s*carbohydrates?|carbohydrates?|of\s*which\s*sugars?|total\s*sugars?|added\s*sugars?|sugars?|dietary\s*fib(?:er|re)|fib(?:er|re)|proteins?|calcium|iron|potassium|vitamin\s*[a-z0-9]+)\b(?:\s*[:\-]|\s+\d|\s*\()/i.test(trimmed)) {
+    if (/^(?:energy|calories|total\s*fat|sat\.?\s*fat(?:ty\s*acids|s)?|saturated\s*fats?(?:ty\s*acids)?|saturates|trans\s*fat|monounsaturated|polyunsaturated|cholesterol|sodium|salt|total\s*carbohydrates?|carbohydrates?|of\s*which\s*sugars?|total\s*sugars?|added\s*sugars?|sugars?|dietary\s*fib(?:er|re)|fib(?:er|re)|proteins?|calcium|iron|potassium|vitamin\s*[a-z0-9]+)\b(?:\s*[:\-]|\s+\d|\s*\()/i.test(trimmed)) {
       return true;
     }
 
     // Lines that are predominantly numeric/unit cells (e.g., "450 kcal 135 kcal" or "12.5 g")
-    if (/^(?:[\d.]+\s*(?:kcal|kj|mg|mcg|ug|g|ml|%)\s*)+$/i.test(trimmed)) {
+    if (/^(?:[\d.]+\s*(?:kcal|kj|mg|mcg|ug|gm|gms|g|ml|%)\s*)+$/i.test(trimmed)) {
       return true;
     }
 
@@ -311,7 +304,7 @@ class OCRService {
 
     // 1. Prefer explicit Ingredients heading (multi-line continuation until nutrition/metadata section)
     const explicitMatch = text.match(
-      /(?:^|\n)\s*ingredients?\s*(?:list)?\s*[:\-]?\s*([\s\S]+?)(?=\n\s*(?:nutrition(?:al)?\s*(?:information|facts|panel|table)|amount\s*per|serving\s*size|per\s*100\s*(?:g|ml)|per\s*serv(?:e|ing)|allergen|allergy\s*advice|storage|best\s*before|manufactured|packed\s*by|net\s*weight|mrp)\b|$)/i
+      /(?:^|\n|\.\s+)\s*(?:ingredients?|composition)\s*(?:list)?\s*[:\-.]?\s*([\s\S]+?)(?=\n\s*(?:nutrition(?:al)?\s*(?:information|facts|panel|table|value)|amount\s*per|serving\s*size|per\s*100\s*(?:gm|gms|grams?|g|ml)|per\s*serv(?:e|ing)|allergen|allergy\s*advice|storage|best\s*before|manufactured|packed\s*by|net\s*weight|mrp)\b|$)/i
     );
 
     if (explicitMatch && explicitMatch[1]) {
@@ -363,7 +356,7 @@ class OCRService {
       const markers = [];
       const patterns = [
         { basis: 'per_100ml', regex: /\b(?:per|\/)\s*100\s*ml\b/ig },
-        { basis: 'per_100g', regex: /\b(?:per|\/)\s*100\s*g\b/ig },
+        { basis: 'per_100g', regex: /\b(?:per|\/)\s*100\s*(?:gm|gms|grams?|g)\b/ig },
         { basis: 'per_serving', regex: /\b(?:per|\/)\s*serv(?:e|ing)\b/ig },
         { basis: 'per_package', regex: /\b(?:per|\/)\s*pack(?:age)?\b/ig }
       ];
@@ -418,7 +411,7 @@ class OCRService {
     if (!text) return empty;
 
     const has100ml = /\b(?:per|\/)\s*100\s*ml\b/i.test(text);
-    const has100g = /\b(?:per|\/)\s*100\s*g\b/i.test(text);
+    const has100g = /\b(?:per|\/)\s*100\s*(?:gm|gms|grams?|g)\b/i.test(text);
     const hasServing = /\b(?:per|\/)\s*serv(?:e|ing)\b/i.test(text);
     const hasPackage = /\b(?:per|\/)\s*pack(?:age)?\b/i.test(text);
 
@@ -483,29 +476,29 @@ class OCRService {
           }
         }
         if (/(?:total\s+sugars?|of\s+which\s+sugars?|sugars?)/i.test(line)) {
-          assignFromRow(line, 'sugar', 'g');
+          assignFromRow(line, 'sugar', 'gm|g');
         }
         if (/\bsodium\b/i.test(line)) {
-          assignFromRow(line, 'sodium', 'mg|g', (v, unit) =>
-            unit === 'g' ? Math.round(v * 1000 * 10) / 10 : Math.round(v * 10) / 10
+          assignFromRow(line, 'sodium', 'mg|gm|g', (v, unit) =>
+            unit === 'g' || unit === 'gm' ? Math.round(v * 1000 * 10) / 10 : Math.round(v * 10) / 10
           );
         }
         if (/\bsalt\b/i.test(line)) {
-          assignFromRow(line, 'salt', 'g', (v) => Math.round(v * 1000) / 1000);
+          assignFromRow(line, 'salt', 'gm|g', (v) => Math.round(v * 1000) / 1000);
         }
-        if (/(?:saturated\s*fat(?:ty\s*acids)?|saturates)/i.test(line)) {
-          assignFromRow(line, 'saturatedFat', 'g');
+        if (/(?:sat\.?\s*fat(?:ty\s*acids|s)?|saturated\s*fats?(?:ty\s*acids)?|saturates)/i.test(line)) {
+          assignFromRow(line, 'saturatedFat', 'gm|g');
         } else if (/(?:total\s*fat|\bfat\b)/i.test(line)) {
-          assignFromRow(line, 'fat', 'g');
+          assignFromRow(line, 'fat', 'gm|g');
         }
         if (/\bproteins?\b/i.test(line)) {
-          assignFromRow(line, 'protein', 'g');
+          assignFromRow(line, 'protein', 'gm|g');
         }
         if (/(?:dietary\s*)?fib(?:er|re)/i.test(line)) {
-          assignFromRow(line, 'fiber', 'g');
+          assignFromRow(line, 'fiber', 'gm|g');
         }
         if (/(?:total\s*)?carbohydrates?/i.test(line)) {
-          assignFromRow(line, 'carbohydrates', 'g');
+          assignFromRow(line, 'carbohydrates', 'gm|g');
         }
       }
 
@@ -556,17 +549,17 @@ class OCRService {
       }
     }
     bucket.calories = calories;
-    bucket.sugar = extractNum(/(?:total\s+sugars?|of\s+which\s+sugars?|sugars?)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
+    bucket.sugar = extractNum(/(?:total\s+sugars?|of\s+which\s+sugars?|sugars?)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
 
     let sodium = extractNum(/\bsodium\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*mg\b/i);
     let sodiumDerived = false;
     if (sodium === null) {
-      const sodiumG = extractNum(/\bsodium\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
+      const sodiumG = extractNum(/\bsodium\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
       if (sodiumG !== null) {
         sodium = Math.round(sodiumG * 1000 * 10) / 10;
       }
     }
-    const salt = extractNum(/\bsalt\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
+    const salt = extractNum(/\bsalt\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
     if (sodium === null && salt !== null) {
       sodium = Math.round((salt / 2.5) * 1000 * 10) / 10;
       sodiumDerived = true;
@@ -574,11 +567,11 @@ class OCRService {
     bucket.sodium = sodium;
     bucket.sodiumDerived = sodiumDerived;
     bucket.salt = salt;
-    bucket.saturatedFat = extractNum(/(?:saturated\s*fat(?:ty\s*acids)?|saturates)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
-    bucket.fat = extractNum(/(?:total\s*fat|(?:^|[\n,;])\s*fat)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
-    bucket.protein = extractNum(/\bproteins?\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
-    bucket.fiber = extractNum(/(?:dietary\s*)?fib(?:er|re)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
-    bucket.carbohydrates = extractNum(/(?:total\s*)?carbohydrates?\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*g\b/i);
+    bucket.saturatedFat = extractNum(/(?:sat\.?\s*fat(?:ty\s*acids|s)?|saturated\s*fats?(?:ty\s*acids)?|saturates)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
+    bucket.fat = extractNum(/(?:total\s*fat|(?<!saturated\s+)(?<!sat\.?\s+)(?<!unsaturated\s+)(?<!trans\s+)\bfat)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
+    bucket.protein = extractNum(/\bproteins?\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
+    bucket.fiber = extractNum(/(?:dietary\s*)?fib(?:er|re)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
+    bucket.carbohydrates = extractNum(/(?:total\s*)?carbohydrates?\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:gm|g)\b/i);
 
     if (has100ml) {
       return { ...bucket, servingNutrition: null, basis: 'per_100ml', basisLabel: 'per 100 ml', basisUncertain: false, ambiguousFields: [] };
@@ -613,10 +606,14 @@ class OCRService {
     if (!text) return false;
     // Only consider food ingredient terms (exclude pure nutrition-panel words like protein/fat/vitamin/calcium)
     const ingredientKeywords = [
-      'ingredient', 'ingredients', 'flour', 'maida', 'wheat', 'corn', 'oats', 'rice',
-      'sugar', 'salt', 'oil', 'palm oil', 'palmolein', 'water', 'milk', 'cocoa',
-      'starch', 'spices', 'emulsifier', 'preservative', 'soy', 'lecithin',
-      'glucose', 'fructose', 'syrup', 'butter', 'yeast', 'baking', 'flavour', 'flavor'
+      'ingredient', 'ingredients', 'flour', 'maida', 'atta', 'wheat', 'corn', 'oat', 'oats', 'rice', 'millet', 'ragi',
+      'sugar', 'salt', 'oil', 'palm oil', 'palmolein', 'water', 'milk', 'cocoa', 'chocolate', 'butter', 'cream', 'ghee',
+      'starch', 'spice', 'spices', 'emulsifier', 'preservative', 'soy', 'lecithin', 'yeast', 'baking', 'flavour', 'flavor',
+      'glucose', 'fructose', 'syrup', 'honey', 'jaggery', 'maltodextrin', 'dextrose',
+      'almond', 'almonds', 'peanut', 'peanuts', 'cashew', 'walnut', 'chia', 'sesame', 'raisins',
+      'edible', 'vegetable', 'potato', 'onion', 'garlic', 'ginger', 'tomato', 'chilli', 'pepper', 'cumin', 'turmeric',
+      'besan', 'gram', 'lentil', 'dal', 'seasoning', 'condiment', 'condiments', 'acidity', 'regulator',
+      'antioxidant', 'raising', 'stabiliser', 'stabilizer', 'thickener', 'vinegar', 'citric'
     ];
 
     const lowerText = text.toLowerCase();
@@ -628,7 +625,7 @@ class OCRService {
       }
     }
 
-    return keywordCount >= 2 || (keywordCount >= 1 && text.length > 60 && /,/.test(text));
+    return keywordCount >= 2 || (keywordCount >= 1 && /,/.test(text) && text.length >= 18);
   }
 }
 

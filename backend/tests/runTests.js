@@ -405,6 +405,60 @@ async function main() {
     assert.strictEqual(processed.extractedNutrition.saturatedFat, null);
   });
 
+  await test('OCR parses same-line Fat, Per 100 gm, Sat Fat abbreviation, and bulleted ingredients', () => {
+    const raw = [
+      'Nutritional Information (Per 100 gm)',
+      'Energy: 450 kcal Fat: 18.5 g Sat Fat: 7.2 g',
+      'Total Sugars: 21.0 g Sodium: 320 mg Protein: 6.5 g',
+      'INGREDIENTS: Wheat Flour (62%) \u2022 Edible Vegetable Oil \u2022 Sugar \u2022 Salt'
+    ].join('\n');
+    const processed = ocrService.processOcrText(raw, null);
+    assert.strictEqual(processed.success, true);
+    assert.strictEqual(processed.ingredientsFound, true);
+    assert.strictEqual(processed.extractedNutrition.basis, 'per_100g');
+    assert.strictEqual(processed.extractedNutrition.calories, 450);
+    assert.strictEqual(processed.extractedNutrition.fat, 18.5);
+    assert.strictEqual(processed.extractedNutrition.saturatedFat, 7.2);
+    assert.strictEqual(processed.extractedNutrition.sugar, 21);
+    assert.strictEqual(processed.extractedNutrition.sodium, 320);
+    assert.strictEqual(processed.extractedNutrition.protein, 6.5);
+    assert.ok(processed.ingredientsText.includes('Wheat Flour (62%), Edible Vegetable Oil, Sugar, Salt'));
+  });
+
+  await test('OCR service retries Engine 2 -> Engine 1, accepts OCRExitCode=2 partial parses, and guards > 1 MB limit', async () => {
+    const origCall = ocrService.callOcrSpaceApi;
+    const origKey = process.env.OCR_SPACE_API_KEY;
+    process.env.OCR_SPACE_API_KEY = 'test-ocr-key';
+    const triedEngines = [];
+    try {
+      ocrService.callOcrSpaceApi = async (_buf, _mime, opts) => {
+        triedEngines.push(opts.engine);
+        if (opts.engine === '2') {
+          return { IsErroredOnProcessing: true, ErrorMessage: ['Timeout'] };
+        }
+        return {
+          OCRExitCode: 2,
+          ParsedResults: [{
+            ParsedText: 'INGREDIENTS: Rolled Oats, Honey, Almonds.\nNutrition Facts Per 100 g\nCalories: 380 kcal\nTotal Fat: 6.5 g'
+          }]
+        };
+      };
+      const res = await ocrService.extractIngredientsFromImage(Buffer.alloc(500, 1), 'image/jpeg');
+      assert.deepStrictEqual(triedEngines, ['2', '1']);
+      assert.strictEqual(res.success, true);
+      assert.strictEqual(res.ingredientsFound, true);
+      assert.strictEqual(res.extractedNutrition.fat, 6.5);
+
+      const oversized = await ocrService.extractIngredientsFromImage(Buffer.alloc(1025 * 1024, 1), 'image/jpeg');
+      assert.strictEqual(oversized.success, false);
+      assert.ok(/1 MB/i.test(oversized.error));
+    } finally {
+      ocrService.callOcrSpaceApi = origCall;
+      if (origKey === undefined) delete process.env.OCR_SPACE_API_KEY;
+      else process.env.OCR_SPACE_API_KEY = origKey;
+    }
+  });
+
   // =========================================================================
   // E. AI HALLUCINATION, VALIDATION & FAILOVER TESTS
   // =========================================================================
