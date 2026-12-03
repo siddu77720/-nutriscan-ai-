@@ -1,6 +1,7 @@
 // backend/services/groqService.js - UPDATED WITH ACTIVE GROQ MODELS
 
 const path = require('path');
+const axios = require('axios');
 const Groq = require('groq-sdk');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 
@@ -65,6 +66,87 @@ const formatProductLabel = (productInfo = {}) => {
     .map(v => (typeof v === 'string' ? v.trim() : ''))
     .filter(v => v && !/^unknown (product|brand)$/i.test(v));
   return [...new Set(parts)].join(' - ');
+};
+
+const KNOWN_PRODUCT_LINKS = {
+  "mcvitie's digestive biscuits": 'https://www.amazon.in/dp/B08D4DS89J',
+  'britannia nutrichoice digestive': 'https://www.amazon.in/dp/B07BHWV3VK',
+  "baked lay's chips": 'https://www.amazon.in/dp/B09VR6SKFK',
+  'too yumm! baked chips': 'https://www.amazon.in/dp/B07R487WMY',
+  'lindt excellence 70% dark chocolate': 'https://www.amazon.in/dp/B01MUH0TKL',
+  'amul dark chocolate 55%': 'https://www.amazon.in/dp/B074QFSD6C',
+  'britannia 100% whole wheat bread': 'https://www.amazon.in/dp/B0CXJJNNWP',
+  'harvest gold whole wheat bread': 'https://www.amazon.in/dp/B0854WLSX9',
+  'patanjali atta noodles': 'https://www.amazon.in/dp/B0HFD7VM6C',
+  'slurrp farm millet noodles': 'https://www.amazon.in/dp/B0HF4X3BJD',
+  "kellogg's rolled oats": 'https://www.amazon.in/dp/B0B15HXLHQ',
+  "bagrry's crunchy muesli": 'https://www.amazon.in/dp/B00LA5NZR4',
+  'raw pressery valencia orange juice': 'https://www.amazon.in/dp/B0794TLV6B',
+  'paper boat coconut water': 'https://www.amazon.in/dp/B0D96DSK42',
+  'farmley roasted makhana': 'https://www.amazon.in/dp/B0B2WZFTPQ',
+  'happilo healthy nutmix': 'https://www.amazon.in/dp/B01LY6B085'
+};
+
+const productLinkCache = new Map();
+const LINK_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+const resolveAmazonProductUrl = async (productName) => {
+  const cleanName = String(productName || '').trim();
+  const searchUrl = `https://www.amazon.in/s?k=${encodeURIComponent(cleanName)}`;
+  if (!cleanName) return searchUrl;
+
+  const known = KNOWN_PRODUCT_LINKS[cleanName.toLowerCase()];
+  if (known) return known;
+
+  const cached = productLinkCache.get(cleanName.toLowerCase());
+  if (cached && Date.now() - cached.ts < LINK_CACHE_TTL_MS) {
+    return cached.url;
+  }
+
+  try {
+    const r = await axios.get(searchUrl, {
+      timeout: 3500,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-IN,en;q=0.9'
+      }
+    });
+
+    const html = typeof r.data === 'string' ? r.data : '';
+    if (!html || /captcha|validateCaptcha|robot check/i.test(html)) {
+      return searchUrl;
+    }
+
+    const blocks = html.split('data-component-type="s-search-result"').slice(1, 16);
+    const words = cleanName.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 3);
+    const candidates = [];
+
+    for (const b of blocks) {
+      const isAd = /AdHolder|Sponsored/i.test(b.slice(0, 700));
+      const dpMatch = b.match(/href="([^"]*\/dp\/([A-Z0-9]{10})[^"]*)"/);
+      if (!dpMatch) continue;
+      const asin = dpMatch[2];
+      const titleMatch = b.match(/<h2[^>]*aria-label="([^"]+)"/i) || b.match(/<h2[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/i);
+      const titleLower = (titleMatch ? titleMatch[1] : '').replace(/&amp;/g, '&').toLowerCase();
+      let score = 0;
+      for (const w of words) {
+        if (titleLower.includes(w)) score++;
+      }
+      if (!isAd) score += 0.5;
+      candidates.push({ asin, score, isAd });
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.score - a.score);
+      const directUrl = `https://www.amazon.in/dp/${candidates[0].asin}`;
+      productLinkCache.set(cleanName.toLowerCase(), { url: directUrl, ts: Date.now() });
+      return directUrl;
+    }
+  } catch (err) {
+    // Graceful fallback to search URL if live Amazon resolution times out
+  }
+
+  return searchUrl;
 };
 
 const getGroqExplanation = async (ingredientsText, analysisResult, productInfo = {}) => {
@@ -215,6 +297,16 @@ IMPORTANT: Both alternatives MUST belong to the exact same food category as the 
       const altContext = productLabel ? `${productLabel} ${ingredientsText}` : ingredientsText;
       alternatives = getAlternativeFromProductType(altContext, harmfulIngredients, score);
     }
+
+    // Resolve direct Amazon product page URLs (/dp/<ASIN>) in parallel
+    if (alternatives.length > 0) {
+      alternatives = await Promise.all(
+        alternatives.map(async (alt) => ({
+          ...alt,
+          link: await resolveAmazonProductUrl(alt.name)
+        }))
+      );
+    }
     
     if (response && response.length > 100) {
       return {
@@ -250,12 +342,12 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
     alternatives.push({
       name: "McVitie's Digestive Biscuits",
       description: "Whole wheat, more fiber, less sugar than cream biscuits",
-      link: "https://www.amazon.in/s?k=McVitie%27s+Digestive+Biscuits"
+      link: KNOWN_PRODUCT_LINKS["mcvitie's digestive biscuits"]
     });
     alternatives.push({
       name: "Britannia NutriChoice Digestive",
       description: "High fiber, multigrain, lower sugar content",
-      link: "https://www.amazon.in/s?k=NutriChoice+Digestive+Biscuits"
+      link: KNOWN_PRODUCT_LINKS['britannia nutrichoice digestive']
     });
     return alternatives;
   }
@@ -265,13 +357,13 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
            text.includes('potato') || text.includes('namkeen') || text.includes('bhujia')) {
     alternatives.push({
       name: "Baked Lay's Chips",
-      description: "75% less fat than regular potato chips, baked not fried",
-      link: "https://www.amazon.in/s?k=Baked+Lays+Chips"
+      description: "Oven baked potato chips instead of deep-fried crisps",
+      link: KNOWN_PRODUCT_LINKS["baked lay's chips"]
     });
     alternatives.push({
       name: "Too Yumm! Baked Chips",
-      description: "Baked not fried, multigrain, less oil",
-      link: "https://www.amazon.in/s?k=Too+Yumm+Baked+Chips"
+      description: "Baked not fried, multigrain snack option",
+      link: KNOWN_PRODUCT_LINKS['too yumm! baked chips']
     });
     return alternatives;
   }
@@ -280,13 +372,13 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   else if (text.includes('chocolate') || text.includes('cocoa') || text.includes('cacao')) {
     alternatives.push({
       name: "Lindt Excellence 70% Dark Chocolate",
-      description: "Less sugar, more antioxidants, same chocolate taste",
-      link: "https://www.amazon.in/s?k=Lindt+70+Dark+Chocolate"
+      description: "Less sugar, higher cocoa solids, rich antioxidants",
+      link: KNOWN_PRODUCT_LINKS['lindt excellence 70% dark chocolate']
     });
     alternatives.push({
       name: "Amul Dark Chocolate 55%",
-      description: "Indian brand with less sugar and no palm oil",
-      link: "https://www.amazon.in/s?k=Amul+Dark+Chocolate"
+      description: "Higher cocoa dark chocolate option",
+      link: KNOWN_PRODUCT_LINKS['amul dark chocolate 55%']
     });
     return alternatives;
   }
@@ -294,14 +386,14 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // BREAD
   else if (text.includes('bread') || text.includes('bun') || text.includes('pav') || text.includes('toast')) {
     alternatives.push({
-      name: "Whole Wheat Brown Bread",
-      description: "More fiber than white bread, same bread",
-      link: "https://www.amazon.in/s?k=Whole+Wheat+Bread"
+      name: "Britannia 100% Whole Wheat Bread",
+      description: "Whole wheat flour bread with more natural fiber",
+      link: KNOWN_PRODUCT_LINKS['britannia 100% whole wheat bread']
     });
     alternatives.push({
-      name: "Multigrain Bread",
-      description: "Rich in protein and fiber, healthier than white bread",
-      link: "https://www.amazon.in/s?k=Multigrain+Bread"
+      name: "Harvest Gold Whole Wheat Bread",
+      description: "100% atta whole wheat bread alternative",
+      link: KNOWN_PRODUCT_LINKS['harvest gold whole wheat bread']
     });
     return alternatives;
   }
@@ -309,14 +401,14 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // NOODLES / MAGGI
   else if (text.includes('noodle') || text.includes('maggi') || text.includes('pasta')) {
     alternatives.push({
-      name: "Whole Wheat Pasta",
-      description: "More fiber, lower glycemic index than white pasta",
-      link: "https://www.amazon.in/s?k=Whole+Wheat+Pasta"
+      name: "Patanjali Atta Noodles",
+      description: "Whole wheat atta noodles with more dietary fiber",
+      link: KNOWN_PRODUCT_LINKS['patanjali atta noodles']
     });
     alternatives.push({
-      name: "Oats Noodles",
-      description: "Oat based, high fiber, lower fat than instant noodles",
-      link: "https://www.amazon.in/s?k=Oats+Noodles"
+      name: "Slurrp Farm Millet Noodles",
+      description: "Millet-based, non-fried alternative to instant noodles",
+      link: KNOWN_PRODUCT_LINKS['slurrp farm millet noodles']
     });
     return alternatives;
   }
@@ -324,14 +416,14 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // CEREAL / OATS
   else if (text.includes('cereal') || text.includes('cornflakes') || text.includes('oat') || text.includes('muesli')) {
     alternatives.push({
-      name: "Kellogg's Oats",
-      description: "High fiber, low sugar, heart healthy",
-      link: "https://www.amazon.in/s?k=Kellogg+Oats"
+      name: "Kellogg's Rolled Oats",
+      description: "High fiber, whole grain, heart-healthy breakfast option",
+      link: KNOWN_PRODUCT_LINKS["kellogg's rolled oats"]
     });
     alternatives.push({
-      name: "Muesli with Nuts & Seeds",
-      description: "Whole grains, nuts, seeds - natural energy, less sugar",
-      link: "https://www.amazon.in/s?k=Muesli+Nuts+Seeds"
+      name: "Bagrry's Crunchy Muesli",
+      description: "Whole grains, brans, nuts & raisins for natural energy",
+      link: KNOWN_PRODUCT_LINKS["bagrry's crunchy muesli"]
     });
     return alternatives;
   }
@@ -339,14 +431,14 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // JUICE / SODA
   else if (text.includes('juice') || text.includes('soda') || text.includes('coke') || text.includes('pepsi')) {
     alternatives.push({
-      name: "Raw Pressery Cold Pressed Juice",
-      description: "No added sugar, real fruit juice, no preservatives",
-      link: "https://www.amazon.in/s?k=Raw+Pressery+Juice"
+      name: "Raw Pressery Valencia Orange Juice",
+      description: "Cold-pressed fruit juice with no added preservatives",
+      link: KNOWN_PRODUCT_LINKS['raw pressery valencia orange juice']
     });
     alternatives.push({
-      name: "Fresh Coconut Water",
-      description: "Natural hydration, no sugar, electrolytes",
-      link: "https://www.amazon.in/s?k=Fresh+Coconut+Water"
+      name: "Paper Boat Coconut Water",
+      description: "Light coconut water hydration alternative",
+      link: KNOWN_PRODUCT_LINKS['paper boat coconut water']
     });
     return alternatives;
   }
@@ -354,14 +446,14 @@ function getAlternativeFromProductType(ingredientsText, harmfulIngredients, scor
   // DEFAULT
   else {
     alternatives.push({
-      name: "Roasted Makhana (Fox Nuts)",
-      description: "Low calorie, high protein, natural crunchy snack",
-      link: "https://www.amazon.in/s?k=Roasted+Makhana"
+      name: "Farmley Roasted Makhana",
+      description: "Roasted fox nuts for a lighter, crunchy snack",
+      link: KNOWN_PRODUCT_LINKS['farmley roasted makhana']
     });
     alternatives.push({
-      name: "Mixed Nuts & Seeds",
-      description: "Healthy fats, protein, natural energy",
-      link: "https://www.amazon.in/s?k=Mixed+Nuts+Seeds"
+      name: "Happilo Healthy Nutmix",
+      description: "Healthy fats, protein, and natural energy from nuts & seeds",
+      link: KNOWN_PRODUCT_LINKS['happilo healthy nutmix']
     });
     return alternatives;
   }
